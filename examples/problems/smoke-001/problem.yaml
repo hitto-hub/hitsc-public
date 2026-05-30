@@ -1,0 +1,36 @@
+id: smoke-001
+title: "Firecracker SSH smoke test"
+description: "Firecracker microVMの起動、TAP疎通、SSH port到達性を確認する基盤テスト問題"
+difficulty: smoke
+version: "0.1.0"
+
+image:
+  kernel: /var/lib/hitsc-firecracker/kernels/vmlinux-6.1-firecracker
+  rootfs_template: /var/lib/hitsc-firecracker/problems/smoke-001/rootfs.base.ext4
+
+runtime:
+  vcpu: 1
+  memory_mib: 256
+  kernel_args: "console=ttyS0 reboot=k panic=1"
+
+network:
+  mode: tap
+  base_cidr: "172.16.0.0/16"
+  guest_ip: "172.16.20.2"
+  host_ip: "172.16.20.1"
+  prefix: 30
+  ssh_user: root
+  ssh_port: 22
+  ssh_password: hitsc
+
+scoring:
+  type: command
+  command: "/var/lib/hitsc-firecracker/problems/smoke-001/scripts/check.sh"
+  timeout_seconds: 10
+
+reset:
+  strategy: rootfs_copy
+
+security:
+  use_jailer: false
+  use_netns: false
