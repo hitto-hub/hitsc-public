@@ -1,0 +1,37 @@
+- name: Build HITSC rootfs template with Ansible
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    rootfs: "{{ hitsc_rootfs_mount }}"
+  tasks:
+    - name: Ensure nginx document root exists
+      ansible.builtin.file:
+        path: "{{ rootfs }}/var/www/html"
+        state: directory
+        mode: "0755"
+
+    - name: Write sample index page
+      ansible.builtin.copy:
+        dest: "{{ rootfs }}/var/www/html/index.html"
+        mode: "0644"
+        content: |
+          <!doctype html>
+          <html>
+          <body>
+            <h1>Welcome to HITSC</h1>
+          </body>
+          </html>
+
+    - name: Ensure systemd wants directory exists
+      ansible.builtin.file:
+        path: "{{ rootfs }}/etc/systemd/system/multi-user.target.wants"
+        state: directory
+        mode: "0755"
+
+    - name: Enable nginx service
+      ansible.builtin.file:
+        src: /usr/lib/systemd/system/nginx.service
+        dest: "{{ rootfs }}/etc/systemd/system/multi-user.target.wants/nginx.service"
+        state: link
+        force: true

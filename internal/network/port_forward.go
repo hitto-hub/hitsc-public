@@ -29,30 +29,25 @@ func (m PortForwardManager) Create(namespace, ticketID string, ports []model.Pub
 		if err := validatePublishedPort(port); err != nil {
 			return err
 		}
-		comment := portForwardComment(port)
-		published := strconv.Itoa(port.PublishedPort)
-		target := fmt.Sprintf("%s:%d", port.TargetIP, port.TargetPort)
-		nsTarget := fmt.Sprintf("%s:%d", nsIP, port.PublishedPort)
-
-		rootRules := [][]string{
-			{"-t", "nat", "PREROUTING", "-p", port.Protocol, "-d", port.BindAddr, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", nsTarget},
-			{"-t", "nat", "OUTPUT", "-p", port.Protocol, "-d", port.BindAddr, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", nsTarget},
-			{"-t", "nat", "POSTROUTING", "-p", port.Protocol, "-d", nsIP, "--dport", published, "-m", "comment", "--comment", comment, "-j", "SNAT", "--to-source", rootIP},
-			{"FORWARD", "-o", rootDev, "-p", port.Protocol, "-d", nsIP, "--dport", published, "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
-			{"FORWARD", "-i", rootDev, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
+		for _, rule := range legacyPortForwardRootRules(port, rootDev, rootIP, nsIP) {
+			if err := deleteIPTablesRuleIfExists(m.Timeout, "", rule); err != nil {
+				return fmt.Errorf("delete legacy root port-forward rule for %s: %w", port.Name, err)
+			}
 		}
+		for _, rule := range legacyPortForwardNamespaceRules(port, nsDev, rootIP) {
+			if err := deleteIPTablesRuleIfExists(m.Timeout, namespace, rule); err != nil {
+				return fmt.Errorf("delete legacy namespace port-forward rule for %s: %w", port.Name, err)
+			}
+		}
+
+		rootRules := portForwardRootRules(port, rootDev, rootIP, nsIP)
 		for _, rule := range rootRules {
 			if err := ensureIPTablesRule(m.Timeout, "", rule); err != nil {
 				return err
 			}
 		}
 
-		namespaceRules := [][]string{
-			{"-t", "nat", "PREROUTING", "-i", nsDev, "-p", port.Protocol, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", target},
-			{"-t", "nat", "POSTROUTING", "-p", port.Protocol, "-s", rootIP, "-d", port.TargetIP, "--dport", strconv.Itoa(port.TargetPort), "-m", "comment", "--comment", comment, "-j", "SNAT", "--to-source", port.HostIP},
-			{"FORWARD", "-i", nsDev, "-p", port.Protocol, "-d", port.TargetIP, "--dport", strconv.Itoa(port.TargetPort), "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
-			{"FORWARD", "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
-		}
+		namespaceRules := portForwardNamespaceRules(port, nsDev, rootIP)
 		for _, rule := range namespaceRules {
 			if err := ensureIPTablesRule(m.Timeout, namespace, rule); err != nil {
 				return err
@@ -73,33 +68,68 @@ func (m PortForwardManager) Delete(namespace, ticketID string, ports []model.Pub
 		if err := validatePublishedPort(port); err != nil {
 			continue
 		}
-		comment := portForwardComment(port)
-		published := strconv.Itoa(port.PublishedPort)
-		target := fmt.Sprintf("%s:%d", port.TargetIP, port.TargetPort)
-		nsTarget := fmt.Sprintf("%s:%d", nsIP, port.PublishedPort)
-		rootRules := [][]string{
-			{"-t", "nat", "PREROUTING", "-p", port.Protocol, "-d", port.BindAddr, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", nsTarget},
-			{"-t", "nat", "OUTPUT", "-p", port.Protocol, "-d", port.BindAddr, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", nsTarget},
-			{"-t", "nat", "POSTROUTING", "-p", port.Protocol, "-d", nsIP, "--dport", published, "-m", "comment", "--comment", comment, "-j", "SNAT", "--to-source", rootIP},
-			{"FORWARD", "-o", rootDev, "-p", port.Protocol, "-d", nsIP, "--dport", published, "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
-			{"FORWARD", "-i", rootDev, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
-		}
+		rootRules := append(portForwardRootRules(port, rootDev, rootIP, nsIP), legacyPortForwardRootRules(port, rootDev, rootIP, nsIP)...)
 		for _, rule := range rootRules {
 			if err := deleteIPTablesRuleIfExists(m.Timeout, "", rule); err != nil {
 				return fmt.Errorf("delete root port-forward rule for %s: %w", port.Name, err)
 			}
 		}
-		namespaceRules := [][]string{
-			{"-t", "nat", "PREROUTING", "-i", nsDev, "-p", port.Protocol, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", target},
-			{"-t", "nat", "POSTROUTING", "-p", port.Protocol, "-s", rootIP, "-d", port.TargetIP, "--dport", strconv.Itoa(port.TargetPort), "-m", "comment", "--comment", comment, "-j", "SNAT", "--to-source", port.HostIP},
-			{"FORWARD", "-i", nsDev, "-p", port.Protocol, "-d", port.TargetIP, "--dport", strconv.Itoa(port.TargetPort), "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
-			{"FORWARD", "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
-		}
+		namespaceRules := append(portForwardNamespaceRules(port, nsDev, rootIP), legacyPortForwardNamespaceRules(port, nsDev, rootIP)...)
 		for _, rule := range namespaceRules {
 			_ = deleteIPTablesRule(m.Timeout, namespace, rule)
 		}
 	}
 	return nil
+}
+
+func portForwardRootRules(port model.PublishedPortState, rootDev, rootIP, nsIP string) [][]string {
+	comment := portForwardComment(port)
+	published := strconv.Itoa(port.PublishedPort)
+	nsTarget := fmt.Sprintf("%s:%d", nsIP, port.PublishedPort)
+	return [][]string{
+		{"-t", "nat", "PREROUTING", "-p", port.Protocol, "-d", port.BindAddr, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", nsTarget},
+		{"-t", "nat", "OUTPUT", "-p", port.Protocol, "-d", port.BindAddr, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", nsTarget},
+		{"-t", "nat", "POSTROUTING", "-p", port.Protocol, "-d", nsIP, "--dport", published, "-m", "comment", "--comment", comment, "-j", "SNAT", "--to-source", rootIP},
+		{"FORWARD", "-o", rootDev, "-p", port.Protocol, "-d", nsIP, "--dport", published, "-m", "conntrack", "--ctorigdst", port.BindAddr, "--ctorigdstport", published, "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
+		{"FORWARD", "-i", rootDev, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
+	}
+}
+
+func portForwardNamespaceRules(port model.PublishedPortState, nsDev, rootIP string) [][]string {
+	comment := portForwardComment(port)
+	published := strconv.Itoa(port.PublishedPort)
+	target := fmt.Sprintf("%s:%d", port.TargetIP, port.TargetPort)
+	return [][]string{
+		{"-t", "nat", "PREROUTING", "-i", nsDev, "-s", rootIP, "-p", port.Protocol, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", target},
+		{"-t", "nat", "POSTROUTING", "-p", port.Protocol, "-s", rootIP, "-d", port.TargetIP, "--dport", strconv.Itoa(port.TargetPort), "-m", "comment", "--comment", comment, "-j", "SNAT", "--to-source", port.HostIP},
+		{"FORWARD", "-i", nsDev, "-s", rootIP, "-p", port.Protocol, "-d", port.TargetIP, "--dport", strconv.Itoa(port.TargetPort), "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
+		{"FORWARD", "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
+	}
+}
+
+func legacyPortForwardRootRules(port model.PublishedPortState, rootDev, rootIP, nsIP string) [][]string {
+	comment := portForwardComment(port)
+	published := strconv.Itoa(port.PublishedPort)
+	nsTarget := fmt.Sprintf("%s:%d", nsIP, port.PublishedPort)
+	return [][]string{
+		{"FORWARD", "-o", rootDev, "-p", port.Protocol, "-d", nsIP, "--dport", published, "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
+		{"-t", "nat", "PREROUTING", "-p", port.Protocol, "-d", port.BindAddr, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", nsTarget},
+		{"-t", "nat", "OUTPUT", "-p", port.Protocol, "-d", port.BindAddr, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", nsTarget},
+		{"-t", "nat", "POSTROUTING", "-p", port.Protocol, "-d", nsIP, "--dport", published, "-m", "comment", "--comment", comment, "-j", "SNAT", "--to-source", rootIP},
+		{"FORWARD", "-i", rootDev, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
+	}
+}
+
+func legacyPortForwardNamespaceRules(port model.PublishedPortState, nsDev, rootIP string) [][]string {
+	comment := portForwardComment(port)
+	published := strconv.Itoa(port.PublishedPort)
+	target := fmt.Sprintf("%s:%d", port.TargetIP, port.TargetPort)
+	return [][]string{
+		{"-t", "nat", "PREROUTING", "-i", nsDev, "-p", port.Protocol, "--dport", published, "-m", "comment", "--comment", comment, "-j", "DNAT", "--to-destination", target},
+		{"-t", "nat", "POSTROUTING", "-p", port.Protocol, "-s", rootIP, "-d", port.TargetIP, "--dport", strconv.Itoa(port.TargetPort), "-m", "comment", "--comment", comment, "-j", "SNAT", "--to-source", port.HostIP},
+		{"FORWARD", "-i", nsDev, "-p", port.Protocol, "-d", port.TargetIP, "--dport", strconv.Itoa(port.TargetPort), "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
+		{"FORWARD", "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", comment, "-j", "ACCEPT"},
+	}
 }
 
 func validatePublishedPort(port model.PublishedPortState) error {

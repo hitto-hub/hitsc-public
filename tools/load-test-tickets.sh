@@ -4,6 +4,9 @@ set -euo pipefail
 PROBLEM_ID="${1:-smoke-001}"
 COUNT="${2:-5}"
 PARALLEL="${3:-1}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HITSC_REPO_DIR="${HITSC_REPO_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+MONITOR_WORKER="${MONITOR_WORKER:-${HITSC_REPO_DIR}/tools/monitor-worker.sh}"
 RUN_ID="${RUN_ID:-$(date +%Y%m%d-%H%M%S)}"
 DATA_DIR="${HITSC_DATA_DIR:-/var/lib/hitsc-firecracker}"
 SAFE_PROBLEM_ID="$(printf '%s' "${PROBLEM_ID}" | tr -c 'A-Za-z0-9._-' '_')"
@@ -15,6 +18,8 @@ TICKETS_FILE="${TICKETS_FILE:-${RUN_DIR}/tickets.txt}"
 SCORE="${SCORE:-1}"
 DESTROY="${DESTROY:-0}"
 SETTLE_SECONDS="${SETTLE_SECONDS:-30}"
+USER_COUNT="${USER_COUNT:-0}"
+USER_PREFIX="${USER_PREFIX:-load-user}"
 
 setup_logging() {
   mkdir -p "${RUN_DIR}"
@@ -75,11 +80,15 @@ write_environment_snapshot() {
     echo "score=${SCORE}"
     echo "destroy=${DESTROY}"
     echo "settle_seconds=${SETTLE_SECONDS}"
+    echo "user_count=${USER_COUNT}"
+    echo "user_prefix=${USER_PREFIX}"
     echo "data_dir=${DATA_DIR}"
     echo "run_dir=${RUN_DIR}"
     echo "log_file=${LOG_FILE}"
     echo "tickets_file=${TICKETS_FILE}"
     echo "timings_file=${TIMINGS_FILE}"
+    echo "hitsc_repo_dir=${HITSC_REPO_DIR}"
+    echo "monitor_worker=${MONITOR_WORKER}"
     echo "hitsc=$(command -v hitsc 2>/dev/null || true)"
     echo "uname=$(uname -a)"
     echo "cpu_cores=$(nproc)"
@@ -91,10 +100,10 @@ monitor_snapshot() {
   local name="$1"
   local output="${RUN_DIR}/monitor-${name}.txt"
   log "monitor snapshot: ${name} -> ${output}"
-  if [[ -x tools/monitor-worker.sh ]]; then
-    COMPACT=1 tools/monitor-worker.sh | tee "${output}" || true
+  if [[ -x "${MONITOR_WORKER}" ]]; then
+    COMPACT=1 "${MONITOR_WORKER}" | tee "${output}" || true
   else
-    echo "tools/monitor-worker.sh not found or not executable" | tee "${output}"
+    echo "monitor worker not found or not executable: ${MONITOR_WORKER}" | tee "${output}"
   fi
 }
 
@@ -201,9 +210,10 @@ require_cmd hitsc xargs date sed awk tee sort uniq nproc uname seq sleep cat
 validate_number COUNT "${COUNT}"
 validate_number PARALLEL "${PARALLEL}"
 validate_nonnegative_number SETTLE_SECONDS "${SETTLE_SECONDS}"
+validate_nonnegative_number USER_COUNT "${USER_COUNT}"
 
 log "HITSC load test"
-log "problem=${PROBLEM_ID} count=${COUNT} parallel=${PARALLEL} score=${SCORE} destroy=${DESTROY} settle_seconds=${SETTLE_SECONDS}"
+log "problem=${PROBLEM_ID} count=${COUNT} parallel=${PARALLEL} score=${SCORE} destroy=${DESTROY} settle_seconds=${SETTLE_SECONDS} user_count=${USER_COUNT} user_prefix=${USER_PREFIX}"
 log "run_dir=${RUN_DIR}"
 log "log_file=${LOG_FILE}"
 log "tickets=${TICKETS_FILE}"
@@ -216,7 +226,13 @@ monitor_snapshot before
 
 for i in $(seq 1 "${COUNT}"); do
   log "issue ${i}/${COUNT}"
-  out="$(hitsc ticket issue "${PROBLEM_ID}" --purpose "load-${PROBLEM_ID}-${RUN_ID}-${i}")"
+  issue_args=(ticket issue "${PROBLEM_ID}" --purpose "load-${PROBLEM_ID}-${RUN_ID}-${i}")
+  if [[ "${USER_COUNT}" -gt 0 ]]; then
+    user_index="$(( ((i - 1) % USER_COUNT) + 1 ))"
+    assigned_user="$(printf '%s-%03d' "${USER_PREFIX}" "${user_index}")"
+    issue_args+=(--assign-to "${assigned_user}")
+  fi
+  out="$(hitsc "${issue_args[@]}")"
   ticket_id="$(printf '%s\n' "${out}" | ticket_id_from_json)"
   if [[ -z "${ticket_id}" ]]; then
     echo "failed to parse ticket id from:" >&2

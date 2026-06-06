@@ -18,7 +18,7 @@ func TestSSHCommandForStateIncludesNonDefaultPort(t *testing.T) {
 		GuestIP:   "10.30.1.2",
 	}
 	got := sshCommandForState(state)
-	want := "ip netns exec hn0123456789 ssh -p 22001 root@10.30.1.2"
+	want := "ip netns exec hn0123456789 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null -o LogLevel=ERROR -p 22001 root@10.30.1.2"
 	if got != want {
 		t.Fatalf("unexpected ssh command: got %q want %q", got, want)
 	}
@@ -31,7 +31,7 @@ func TestSSHCommandForStateOmitsDefaultPort(t *testing.T) {
 		GuestIP: "172.16.10.2",
 	}
 	got := sshCommandForState(state)
-	want := "ssh root@172.16.10.2"
+	want := "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null -o LogLevel=ERROR root@172.16.10.2"
 	if got != want {
 		t.Fatalf("unexpected ssh command: got %q want %q", got, want)
 	}

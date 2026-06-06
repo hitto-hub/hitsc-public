@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hitto/hitsc/internal/bench"
 	"github.com/hitto/hitsc/internal/model"
 	"github.com/hitto/hitsc/internal/store"
 )
@@ -23,6 +24,16 @@ type Runner struct {
 }
 
 func (r Runner) Score(problem *model.Problem, instance *model.InstanceState) (model.ScoreAttempt, error) {
+	span := bench.Start("score", map[string]string{
+		"problem_id":  problem.ID,
+		"ticket_id":   instance.TicketID,
+		"instance_id": instance.InstanceID,
+		"node":        instance.NodeName,
+	})
+	phaseResult := "OK"
+	var phaseErr error
+	defer func() { span.EndResult(phaseResult, phaseErr) }()
+
 	timeout := time.Duration(problem.Scoring.TimeoutSeconds) * time.Second
 	startedAt := time.Now().Format(time.RFC3339)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -42,10 +53,17 @@ func (r Runner) Score(problem *model.Problem, instance *model.InstanceState) (mo
 		"HITSC_TICKET_ID="+instance.TicketID,
 		"HITSC_PROBLEM_ID="+instance.ProblemID,
 		"HITSC_NETNS="+instance.Namespace,
+		"SSH_ASKPASS=/bin/false",
+		"SSH_ASKPASS_REQUIRE=never",
+		"GIT_ASKPASS=/bin/false",
 	)
 	var stdout, stderr bytes.Buffer
+	cmd.Stdin = bytes.NewReader(nil)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	// Checkers must be non-interactive. Detach from the operator terminal so
+	// tools such as ssh cannot leak password prompts into `hitsc server`.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	err := cmd.Run()
 
 	finishedAt := time.Now().Format(time.RFC3339)
@@ -92,10 +110,45 @@ func (r Runner) Score(problem *model.Problem, instance *model.InstanceState) (mo
 	}
 	if r.Store != nil {
 		if dbErr := r.Store.InsertScoreAttempt(record); dbErr != nil {
+			phaseResult = "ERROR"
+			phaseErr = dbErr
 			return record, dbErr
 		}
 	}
+	if span != nil {
+		span.Set("score_result", string(record.Result))
+		span.Set("score", fmt.Sprintf("%d", record.Score))
+		span.Set("exit_code", fmt.Sprintf("%d", record.ExitCode))
+		span.Set("error_class", scoreErrorClass(record.Result))
+	}
+	switch record.Result {
+	case model.ScorePass, model.ScoreFail:
+		phaseResult = "OK"
+		phaseErr = nil
+	case model.ScoreTimeout:
+		phaseResult = "TIMEOUT"
+		phaseErr = context.DeadlineExceeded
+	case model.ScoreError:
+		phaseResult = "ERROR"
+		phaseErr = err
+	default:
+		phaseResult = "ERROR"
+		phaseErr = err
+	}
 	return record, nil
+}
+
+func scoreErrorClass(result model.ScoreResult) string {
+	switch result {
+	case model.ScorePass, model.ScoreFail:
+		return "NONE"
+	case model.ScoreTimeout:
+		return "SCORE_TIMEOUT"
+	case model.ScoreError:
+		return "SCORE_COMMAND_ERROR"
+	default:
+		return "SCORE_UNKNOWN"
+	}
 }
 
 func isCommandExit(err error) bool {

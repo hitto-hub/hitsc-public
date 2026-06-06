@@ -1,0 +1,17 @@
+[Unit]
+Description=HITSC reunique wait barrier
+DefaultDependencies=no
+Wants=network-online.target
+After=local-fs.target systemd-udevd.service systemd-udev-trigger.service systemd-networkd.service systemd-networkd-wait-online.service network-online.target
+Before=ssh.service ssh.socket sshd.service sshd.socket multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=0
+ExecStart=/usr/local/sbin/hitsc-reunique-wait
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

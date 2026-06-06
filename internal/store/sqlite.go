@@ -302,6 +302,35 @@ VALUES (?, ?, ?, ?, ?)`, event.ID, event.TicketID, event.EventType, event.Messag
 	return err
 }
 
+func (s *Store) ListTicketEvents(ticketID string, limit int) ([]model.TicketEvent, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`
+SELECT id, ticket_id, event_type, COALESCE(message, ''), created_at
+FROM ticket_events
+WHERE ticket_id = ?
+ORDER BY created_at DESC, id DESC
+LIMIT ?`, ticketID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var events []model.TicketEvent
+	for rows.Next() {
+		var event model.TicketEvent
+		if err := rows.Scan(&event.ID, &event.TicketID, &event.EventType, &event.Message, &event.CreatedAt); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
 func (s *Store) UpsertPublishedPort(port model.PublishedPortState) error {
 	_, err := s.db.Exec(`
 INSERT INTO published_ports (

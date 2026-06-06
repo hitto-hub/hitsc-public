@@ -2,7 +2,6 @@
 set -euo pipefail
 
 PROBLEM_DIR="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
-ROOTFS_BUILDER="${ROOTFS_BUILDER:-$(cd "${PROBLEM_DIR}/../../.." && pwd)/tools/build-ubuntu-24.04-rootfs.sh}"
 ROOTFS_TEMPLATE="${ROOTFS_TEMPLATE:-${PROBLEM_DIR}/rootfs.base.ext4}"
 BASE_ROOTFS="${BASE_ROOTFS:-/var/lib/hitsc-firecracker/rootfs/ubuntu-24.04-base.ext4}"
 GUEST_IP="${GUEST_IP:-172.16.10.2}"
@@ -21,10 +20,10 @@ if [[ ! -f "${BASE_ROOTFS}" ]]; then
 base rootfs is missing: ${BASE_ROOTFS}
 
 Create it first:
-  sudo "${ROOTFS_BUILDER}"
+  sudo "\${HITSC_REPO_DIR:?set HITSC_REPO_DIR to the HITSC repository directory}/tools/build-ubuntu-24.04-rootfs.sh"
 
-Or set BASE_ROOTFS=/path/to/ubuntu-24.04-base.ext4 and rerun:
-  BASE_ROOTFS=/var/lib/hitsc-firecracker/rootfs/ubuntu-24.04-base.ext4 hitsc problem build nginx-001
+Or set BASE_ROOTFS and rerun:
+  BASE_ROOTFS="${BASE_ROOTFS}" hitsc problem build nginx-001
 EOF
   exit 1
 fi

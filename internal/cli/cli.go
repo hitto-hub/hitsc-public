@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,12 +10,16 @@ import (
 	"os/exec"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/hitto/hitsc/internal/config"
 	"github.com/hitto/hitsc/internal/model"
 	problemsvc "github.com/hitto/hitsc/internal/problem"
+	snapshotsvc "github.com/hitto/hitsc/internal/snapshot"
+	"github.com/hitto/hitsc/internal/sshcmd"
 	"github.com/hitto/hitsc/internal/store"
 	ticketsvc "github.com/hitto/hitsc/internal/ticket"
+	"github.com/hitto/hitsc/internal/webui"
 )
 
 func Main(args []string, stdout, stderr io.Writer) int {
@@ -35,23 +40,55 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return runDoctor(args[1:], cfg, stdout, stderr)
 	}
 
-	st, err := store.Open(cfg)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	defer st.Close()
-
 	switch args[0] {
 	case "problem":
+		st, closeStore, code := openStoreIfNeeded(cfg, stderr, problemNeedsStore(args[1:]))
+		if code != 0 {
+			return code
+		}
+		defer closeStore()
 		return runProblem(args[1:], cfg, st, stdout, stderr)
+	case "snapshot":
+		return runSnapshot(args[1:], cfg, nil, stdout, stderr)
+	case "server":
+		st, closeStore, code := openStoreIfNeeded(cfg, stderr, serverNeedsStore(args[1:]))
+		if code != 0 {
+			return code
+		}
+		defer closeStore()
+		return runServer(args[1:], cfg, st, stdout, stderr)
 	case "ticket":
+		st, closeStore, code := openStoreIfNeeded(cfg, stderr, true)
+		if code != 0 {
+			return code
+		}
+		defer closeStore()
 		return runTicket(args[1:], cfg, st, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command: %s\n\n", args[0])
 		printUsage(stderr)
 		return 2
 	}
+}
+
+func openStoreIfNeeded(cfg config.Config, stderr io.Writer, needed bool) (*store.Store, func(), int) {
+	if !needed {
+		return nil, func() {}, 0
+	}
+	st, err := store.Open(cfg)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return nil, func() {}, 1
+	}
+	return st, func() { _ = st.Close() }, 0
+}
+
+func problemNeedsStore(args []string) bool {
+	return len(args) > 1 && args[0] == "build" && !isHelpArg(args[1])
+}
+
+func serverNeedsStore(args []string) bool {
+	return !(len(args) > 0 && isHelpArg(args[0]))
 }
 
 func parseGlobalFlags(args []string, cfg *config.Config) ([]string, error) {
@@ -82,14 +119,53 @@ func parseGlobalFlags(args []string, cfg *config.Config) ([]string, error) {
 	return args, nil
 }
 
+func runServer(args []string, cfg config.Config, st *store.Store, stdout, stderr io.Writer) int {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		fmt.Fprintln(stdout, "usage: hitsc server [--bind 127.0.0.1:8080]")
+		return 0
+	}
+	if st == nil {
+		fmt.Fprintln(stderr, "server requires a metadata store")
+		return 1
+	}
+	fs := flag.NewFlagSet("server", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bind := fs.String("bind", webui.DefaultBind, "address to bind the Web UI server")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "unexpected args: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	fmt.Fprintf(stdout, "serving HITSC operator UI on http://%s\n", *bind)
+	if err := webui.Serve(context.Background(), cfg, st, webui.Options{Bind: *bind}); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
+}
+
 func runProblem(args []string, cfg config.Config, st *store.Store, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printProblemUsage(stderr)
 		return 2
 	}
+	if isHelpArg(args[0]) {
+		printProblemUsage(stdout)
+		return 0
+	}
 	svc := problemsvc.NewService(cfg, st)
 	switch args[0] {
 	case "list":
+		if len(args) == 2 && isHelpArg(args[1]) {
+			fmt.Fprintln(stdout, "usage: hitsc problem list")
+			return 0
+		}
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, "usage: hitsc problem list")
+			return 2
+		}
 		problems, err := svc.List()
 		if err != nil {
 			fmt.Fprintln(stderr, err)
@@ -103,6 +179,10 @@ func runProblem(args []string, cfg config.Config, st *store.Store, stdout, stder
 		_ = tw.Flush()
 		return 0
 	case "show":
+		if len(args) == 2 && isHelpArg(args[1]) {
+			fmt.Fprintln(stdout, "usage: hitsc problem show <problem-id>")
+			return 0
+		}
 		if len(args) != 2 {
 			fmt.Fprintln(stderr, "usage: hitsc problem show <problem-id>")
 			return 2
@@ -114,6 +194,10 @@ func runProblem(args []string, cfg config.Config, st *store.Store, stdout, stder
 		}
 		return printJSON(stdout, p)
 	case "build":
+		if len(args) == 2 && isHelpArg(args[1]) {
+			fmt.Fprintln(stdout, "usage: hitsc problem build <problem-id>")
+			return 0
+		}
 		if len(args) != 2 {
 			fmt.Fprintln(stderr, "usage: hitsc problem build <problem-id>")
 			return 2
@@ -125,9 +209,162 @@ func runProblem(args []string, cfg config.Config, st *store.Store, stdout, stder
 		}
 		fmt.Fprintf(stdout, "built problem %s\n", p.ID)
 		return 0
+	case "validate":
+		return runProblemValidate(args[1:], svc, stdout, stderr)
+	case "init":
+		return runProblemInit(args[1:], svc, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown problem command: %s\n", args[0])
 		printProblemUsage(stderr)
+		return 2
+	}
+}
+
+func runProblemInit(args []string, svc problemsvc.Service, stdout, stderr io.Writer) int {
+	if len(args) < 1 {
+		printProblemInitUsage(stderr)
+		return 2
+	}
+	if isHelpArg(args[0]) {
+		printProblemInitUsage(stdout)
+		return 0
+	}
+	problemID := args[0]
+	fs := flag.NewFlagSet("problem init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	templateName := fs.String("template", "", "problem scaffold template")
+	title := fs.String("title", "", "problem title")
+	difficulty := fs.String("difficulty", "", "problem difficulty")
+	kernel := fs.String("kernel", "", "guest kernel path written to problem.yaml")
+	baseRootFS := fs.String("base-rootfs", "", "base rootfs path referenced by scripts/build.sh")
+	output := fs.String("output", "", "base directory for generated problem directory")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "unexpected args: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	result, err := svc.Init(problemsvc.InitOptions{
+		ID:         problemID,
+		Template:   *templateName,
+		Title:      *title,
+		Difficulty: *difficulty,
+		Kernel:     *kernel,
+		BaseRootFS: *baseRootFS,
+		Output:     *output,
+	})
+	return printStateOrErr(result, err, stdout, stderr)
+}
+
+func runProblemValidate(args []string, svc problemsvc.Service, stdout, stderr io.Writer) int {
+	if len(args) < 1 {
+		printProblemValidateUsage(stderr)
+		return 2
+	}
+	if isHelpArg(args[0]) {
+		printProblemValidateUsage(stdout)
+		return 0
+	}
+	target := args[0]
+	fs := flag.NewFlagSet("problem validate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOutput := fs.Bool("json", false, "print validation report as JSON")
+	strict := fs.Bool("strict", false, "treat warnings as failures")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "unexpected args: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	report, err := svc.Validate(target, problemsvc.ValidationOptions{Strict: *strict})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if *jsonOutput {
+		_ = printJSON(stdout, report)
+	} else {
+		printProblemValidationReport(stdout, report)
+	}
+	if report.HasFailure(*strict) {
+		return 1
+	}
+	return 0
+}
+
+func runSnapshot(args []string, cfg config.Config, st *store.Store, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printSnapshotUsage(stderr)
+		return 2
+	}
+	svc := snapshotsvc.NewService(cfg, st)
+	switch args[0] {
+	case "prepare":
+		if len(args) < 2 {
+			fmt.Fprintln(stderr, "usage: hitsc snapshot prepare <problem-id> [--id <snapshot-id>] [--profile snapshot-fast|snapshot-reunique|snapshot-strict] [--ready-point ssh_ready|reunique_waiting] [--timeout <seconds>] [--force]")
+			return 2
+		}
+		problemID := args[1]
+		fs := flag.NewFlagSet("snapshot prepare", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		snapshotID := fs.String("id", "", "snapshot id")
+		profile := fs.String("profile", "", "snapshot profile")
+		readyPoint := fs.String("ready-point", "", "snapshot ready point")
+		timeoutSeconds := fs.Int("timeout", 60, "ready timeout seconds")
+		force := fs.Bool("force", false, "replace an existing snapshot id")
+		if err := fs.Parse(args[2:]); err != nil {
+			return 2
+		}
+		if fs.NArg() != 0 {
+			fmt.Fprintf(stderr, "unexpected args: %s\n", strings.Join(fs.Args(), " "))
+			return 2
+		}
+		if *timeoutSeconds <= 0 {
+			fmt.Fprintln(stderr, "--timeout must be positive")
+			return 2
+		}
+		meta, err := svc.Prepare(context.Background(), problemID, snapshotsvc.PrepareOptions{
+			SnapshotID:    *snapshotID,
+			Profile:       *profile,
+			ReadyPoint:    *readyPoint,
+			ReadyPointSet: flagWasSet(fs, "ready-point"),
+			ReadyTimeout:  time.Duration(*timeoutSeconds) * time.Second,
+			Force:         *force,
+		})
+		return printStateOrErr(meta, err, stdout, stderr)
+	case "list":
+		if len(args) != 2 {
+			fmt.Fprintln(stderr, "usage: hitsc snapshot list <problem-id>")
+			return 2
+		}
+		items, err := svc.List(args[1])
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "SNAPSHOT\tPROFILE\tREADY\tPROBLEM\tCREATED")
+		for _, item := range items {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", item.SnapshotID, item.Profile, item.ReadyPoint, item.ProblemID, item.CreatedAt)
+		}
+		_ = tw.Flush()
+		return 0
+	case "show":
+		if len(args) < 2 || len(args) > 3 {
+			fmt.Fprintln(stderr, "usage: hitsc snapshot show <problem-id> [snapshot-id]")
+			return 2
+		}
+		snapshotID := snapshotsvc.LatestID
+		if len(args) == 3 {
+			snapshotID = args[2]
+		}
+		meta, err := svc.Show(args[1], snapshotID)
+		return printStateOrErr(meta, err, stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "unknown snapshot command: %s\n", args[0])
+		printSnapshotUsage(stderr)
 		return 2
 	}
 }
@@ -346,19 +583,11 @@ func sshCommandText(state *model.InstanceState) string {
 	if state == nil {
 		return "ssh"
 	}
-	args := append([]string{"ssh"}, sshArgs(state)...)
-	if state.Namespace != "" {
-		args = append([]string{"ip", "netns", "exec", state.Namespace}, args...)
-	}
-	return strings.Join(args, " ")
+	return sshcmd.CommandText(state.Namespace, state.SSHUser, state.GuestIP, state.SSHPort)
 }
 
 func sshArgs(state *model.InstanceState) []string {
-	target := fmt.Sprintf("%s@%s", state.SSHUser, state.GuestIP)
-	if state.SSHPort > 0 && state.SSHPort != 22 {
-		return []string{"-p", fmt.Sprintf("%d", state.SSHPort), target}
-	}
-	return []string{target}
+	return sshcmd.Args(state.SSHUser, state.GuestIP, state.SSHPort)
 }
 
 func selectSSHState(detail *model.TicketDetail, nodeName string) *model.InstanceState {
@@ -389,6 +618,20 @@ func stdinIsTerminal() bool {
 	return err == nil && st.Mode()&os.ModeCharDevice != 0
 }
 
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	seen := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			seen = true
+		}
+	})
+	return seen
+}
+
+func isHelpArg(arg string) bool {
+	return arg == "help" || arg == "--help" || arg == "-h"
+}
+
 func printStateOrErr(v any, err error, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -407,12 +650,31 @@ func printJSON(stdout io.Writer, v any) int {
 	return 0
 }
 
+func printProblemValidationReport(w io.Writer, report *problemsvc.ValidationReport) {
+	if report == nil {
+		return
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "STATUS\tID\tSUBJECT\tMESSAGE")
+	for _, check := range report.Checks {
+		message := check.Message
+		if check.Detail != "" {
+			message = message + " (" + check.Detail + ")"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", check.Status, check.ID, check.Subject, message)
+	}
+	_ = tw.Flush()
+	fmt.Fprintf(w, "summary: OK=%d WARN=%d FAIL=%d TOTAL=%d\n", report.Summary.OK, report.Summary.Warn, report.Summary.Fail, report.Summary.Total)
+}
+
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `hitsc: HITSC Firecracker worker CLI
 
 Usage:
   hitsc [--data-dir DIR] [--firecracker-bin PATH] doctor [--json] [--strict] [--problem <problem-id>]
   hitsc [--data-dir DIR] [--firecracker-bin PATH] problem <command>
+  hitsc [--data-dir DIR] [--firecracker-bin PATH] server [--bind 127.0.0.1:8080]
+  hitsc [--data-dir DIR] [--firecracker-bin PATH] snapshot <command>
   hitsc [--data-dir DIR] [--firecracker-bin PATH] ticket <command>
   hitsc completion <bash|zsh|fish>
 
@@ -422,10 +684,20 @@ Doctor commands:
   doctor --json
   doctor --problem <problem-id>
 
+Server commands:
+  server [--bind 127.0.0.1:8080]
+
 Problem commands:
   problem list
   problem show <problem-id>
   problem build <problem-id>
+  problem validate <problem-id|problem-dir|problem.yaml> [--json] [--strict]
+  problem init <problem-id> [--template single-vm|single-node-topology|multi-vm] [--title <title>] [--difficulty <difficulty>] [--kernel <path>] [--base-rootfs <path>] [--output <dir>]
+
+Snapshot commands:
+  snapshot prepare <problem-id> [--id <snapshot-id>] [--profile snapshot-fast|snapshot-reunique|snapshot-strict] [--ready-point ssh_ready|reunique_waiting] [--timeout <seconds>] [--force]
+  snapshot list <problem-id>
+  snapshot show <problem-id> [snapshot-id]
 
 Ticket commands:
   ticket issue <problem-id> [--assign-to <user-id>] [--purpose <memo>]
@@ -447,7 +719,19 @@ Completion commands:
 }
 
 func printProblemUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: hitsc problem {list|show|build}")
+	fmt.Fprintln(w, "usage: hitsc problem {list|show|build|validate|init}")
+}
+
+func printProblemInitUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: hitsc problem init <problem-id> [--template single-vm|single-node-topology|multi-vm] [--title <title>] [--difficulty <difficulty>] [--kernel <path>] [--base-rootfs <path>] [--output <dir>]")
+}
+
+func printProblemValidateUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: hitsc problem validate <problem-id|problem-dir|problem.yaml> [--json] [--strict]")
+}
+
+func printSnapshotUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: hitsc snapshot {prepare|list|show}")
 }
 
 func printTicketUsage(w io.Writer) {

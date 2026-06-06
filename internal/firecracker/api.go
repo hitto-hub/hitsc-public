@@ -87,6 +87,34 @@ type Action struct {
 	ActionType string `json:"action_type"`
 }
 
+type VMState struct {
+	State string `json:"state"`
+}
+
+type SnapshotCreate struct {
+	MemFilePath  string `json:"mem_file_path"`
+	SnapshotPath string `json:"snapshot_path"`
+	SnapshotType string `json:"snapshot_type,omitempty"`
+}
+
+type MemoryBackend struct {
+	BackendType string `json:"backend_type"`
+	BackendPath string `json:"backend_path"`
+}
+
+type NetworkOverride struct {
+	IfaceID     string `json:"iface_id"`
+	HostDevName string `json:"host_dev_name"`
+}
+
+type SnapshotLoad struct {
+	SnapshotPath     string            `json:"snapshot_path"`
+	MemBackend       MemoryBackend     `json:"mem_backend"`
+	ResumeVM         bool              `json:"resume_vm"`
+	NetworkOverrides []NetworkOverride `json:"network_overrides,omitempty"`
+	ClockRealtime    bool              `json:"clock_realtime,omitempty"`
+}
+
 type ConfigFile struct {
 	BootSource        BootSource         `json:"boot-source"`
 	Drives            []Drive            `json:"drives"`

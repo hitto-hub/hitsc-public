@@ -1,0 +1,86 @@
+# 単一ノード topology 問題の problem.yaml 例。
+#
+# 問題のソースは examples/problems/<problem-id>/ に置きます。
+# workerで実行するときは /var/lib/hitsc-firecracker/problems/<problem-id>/ に配置します。
+#
+# Firecracker VMは1台だけですが、複数VM問題と同じtopology構文で書きます。
+# 1ノード問題でも、物理ネットワークらしい構成として表現したい場合に使います。
+# 例:
+#   - eth0: SSH / 採点用の管理ネットワーク
+#   - eth1: 問題用LANまたは外部向きネットワーク
+#
+# single-vm.problem.yaml と違い、node単位のartifactは次の配下に作られます:
+#   instances/<ticket-id>/nodes/server/
+
+id: single-node-topology-001
+title: "単一ノード topology サンプル"
+description: "1台のVMをtopology形式で起動し、mgmtとlanの2 NICを持たせる"
+difficulty: beginner
+version: "0.1.0"
+
+# この値は単一nodeに継承されるdefaultです。
+image:
+  kernel: /var/lib/hitsc-firecracker/kernels/vmlinux-6.1-firecracker
+  rootfs_template: /var/lib/hitsc-firecracker/problems/single-node-topology-001/rootfs.base.ext4
+
+runtime:
+  vcpu: 1
+  memory_mib: 256
+  kernel_args: "console=ttyS0 reboot=k panic=1 root=/dev/vda rw"
+
+topology:
+  networks:
+    - name: mgmt
+      mode: bridge
+      cidr: "10.40.0.0/24"
+      host_ip: "10.40.0.1"
+      purpose: management
+
+    - name: lan
+      mode: bridge
+      cidr: "172.16.40.0/24"
+      host_ip: "172.16.40.1"
+      # このLANからticket用namespaceの外へ出したい場合だけ nat: true にします。
+      nat: false
+
+  nodes:
+    - name: server
+      role: server
+      interfaces:
+        - name: eth0
+          network: mgmt
+          guest_ip: "10.40.0.2"
+          management: true
+          ssh_user: root
+          ssh_port: 22
+          ssh_password: hitsc
+        - name: eth1
+          network: lan
+          guest_ip: "172.16.40.2"
+          # 1つのnodeに設定できるデフォルトゲートウェイは最大1つです。
+          # eth0の管理ネットワークにはgatewayを設定しません。
+          # gateway: "172.16.40.1"
+
+publish:
+  ports:
+    - name: ssh
+      node: server
+      interface: eth0
+      protocol: tcp
+      guest_port: 22
+      published_port: auto
+      bind: localhost
+
+scoring:
+  type: command
+  command: "/var/lib/hitsc-firecracker/problems/single-node-topology-001/scripts/check.sh"
+  timeout_seconds: 10
+
+reset:
+  strategy: rootfs_copy
+
+security:
+  use_jailer: false
+  # 互換用フィールドです。現在のMVPでは、この値に関係なく、
+  # 単一VM問題もtopology問題もticketごとのnetwork namespace内で起動します。
+  use_netns: true

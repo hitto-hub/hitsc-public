@@ -10,15 +10,18 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
-	"strings"
 	"time"
 
+	"github.com/hitto/hitsc/internal/bench"
 	"github.com/hitto/hitsc/internal/config"
 	"github.com/hitto/hitsc/internal/instance"
 	"github.com/hitto/hitsc/internal/model"
 	"github.com/hitto/hitsc/internal/network"
 	problemsvc "github.com/hitto/hitsc/internal/problem"
+	"github.com/hitto/hitsc/internal/runtime"
 	"github.com/hitto/hitsc/internal/safety"
+	snapshotsvc "github.com/hitto/hitsc/internal/snapshot"
+	"github.com/hitto/hitsc/internal/sshcmd"
 	"github.com/hitto/hitsc/internal/store"
 )
 
@@ -47,25 +50,34 @@ func NewService(cfg config.Config, st *store.Store) Service {
 }
 
 func (s Service) Issue(problemID, assignedUserID, purpose string) (*model.Ticket, error) {
+	span := bench.Start("issue", map[string]string{"problem_id": problemID})
+	var issueErr error
+	defer func() { span.End(issueErr) }()
+
 	if err := safety.ValidateID("problem_id", problemID); err != nil {
+		issueErr = err
 		return nil, err
 	}
 	if assignedUserID != "" {
 		if err := safety.ValidateID("user_id", assignedUserID); err != nil {
+			issueErr = err
 			return nil, err
 		}
 	}
 	p, err := s.Problems.Load(problemID)
 	if err != nil {
+		issueErr = err
 		return nil, err
 	}
 	now := now()
 	if s.Store != nil {
 		if err := s.Store.UpsertProblem(p); err != nil {
+			issueErr = err
 			return nil, err
 		}
 		if assignedUserID != "" {
 			if err := s.Store.UpsertUser(model.User{ID: assignedUserID, DisplayName: assignedUserID, CreatedAt: now}); err != nil {
+				issueErr = err
 				return nil, err
 			}
 		}
@@ -89,12 +101,15 @@ func (s Service) Issue(problemID, assignedUserID, purpose string) (*model.Ticket
 	}
 	if s.Store != nil {
 		if err := s.Store.InsertTicket(ticket); err != nil {
+			issueErr = err
 			return nil, err
 		}
 	}
 	if err := s.writeTicket(ticket); err != nil {
+		issueErr = err
 		return nil, err
 	}
+	span.Set("ticket_id", ticket.ID)
 	_ = s.event(ticket.ID, "ISSUED", fmt.Sprintf("issued for problem %s", p.ID))
 	return ticket, nil
 }
@@ -174,16 +189,7 @@ func (s Service) Show(ticketID string) (*model.TicketDetail, error) {
 }
 
 func sshCommandForState(state *model.InstanceState) string {
-	target := fmt.Sprintf("%s@%s", state.SSHUser, state.GuestIP)
-	args := []string{"ssh"}
-	if state.SSHPort > 0 && state.SSHPort != 22 {
-		args = append(args, "-p", fmt.Sprintf("%d", state.SSHPort))
-	}
-	args = append(args, target)
-	if state.Namespace != "" {
-		args = append([]string{"ip", "netns", "exec", state.Namespace}, args...)
-	}
-	return strings.Join(args, " ")
+	return sshcmd.CommandText(state.Namespace, state.SSHUser, state.GuestIP, state.SSHPort)
 }
 
 func (s Service) Load(ticketID string) (*model.Ticket, error) {
@@ -212,22 +218,63 @@ func (s Service) Start(ticketID string) (*model.InstanceState, error) {
 }
 
 func (s Service) StartInstances(ticketID string) ([]model.InstanceState, error) {
+	span := bench.Start("ticket_start", map[string]string{"ticket_id": ticketID})
+	var startErr error
+	defer func() { span.End(startErr) }()
+
 	ticket, err := s.Load(ticketID)
 	if err != nil {
+		startErr = err
 		return nil, err
 	}
+	span.Set("problem_id", ticket.ProblemID)
 	if ticket.Status == model.TicketClosed || ticket.Status == model.TicketDestroyed || ticket.Status == model.TicketArchived {
-		return nil, fmt.Errorf("ticket %s is %s; issue a new ticket to start a new instance", ticket.ID, ticket.Status)
+		startErr = fmt.Errorf("ticket %s is %s; issue a new ticket to start a new instance", ticket.ID, ticket.Status)
+		return nil, startErr
 	}
 	problem, err := s.Problems.Load(ticket.ProblemID)
 	if err != nil {
+		startErr = err
 		return nil, err
+	}
+	instances := s.Instances
+	if s.Config.RuntimeBackend == runtime.BackendSnapshotRestore {
+		resolved, err := snapshotsvc.Resolve(s.Config, problem.ID)
+		if err != nil {
+			startErr = err
+			return nil, err
+		}
+		if err := resolved.ValidateForProblem(problem, snapshotsvc.ValidateOptions{CheckHashes: s.Config.SnapshotStrictHash}); err != nil {
+			startErr = err
+			return nil, err
+		}
+		cfg := s.Config
+		cfg.SnapshotID = resolved.Metadata.SnapshotID
+		cfg.SnapshotProfile = resolved.Metadata.Profile
+		cfg.SnapshotReadyPoint = resolved.Metadata.ReadyPoint
+		cfg.SnapshotRootFS = resolved.RootFS
+		cfg.SnapshotState = resolved.State
+		cfg.SnapshotMemory = resolved.Memory
+		cfg.SnapshotIdentityDrive = resolved.IdentityDrive
+		if len(resolved.Nodes) > 0 {
+			cfg.SnapshotNodes = make(map[string]config.SnapshotNodePaths, len(resolved.Nodes))
+			for nodeName, paths := range resolved.Nodes {
+				cfg.SnapshotNodes[nodeName] = config.SnapshotNodePaths{
+					RootFS:        paths.RootFS,
+					State:         paths.State,
+					Memory:        paths.Memory,
+					IdentityDrive: paths.IdentityDrive,
+				}
+			}
+		}
+		instances = instance.NewService(cfg, s.Store)
+		span.Set("snapshot_id", resolved.Metadata.SnapshotID)
 	}
 	var states []model.InstanceState
 	if problem.IsMultiVM() {
-		states, err = s.Instances.StartAll(ticket.ProblemID, ticket.ID)
+		states, err = instances.StartAll(ticket.ProblemID, ticket.ID)
 	} else {
-		state, startErr := s.Instances.Start(ticket.ProblemID, ticket.ID)
+		state, startErr := instances.Start(ticket.ProblemID, ticket.ID)
 		if startErr == nil {
 			states = []model.InstanceState{*state}
 		}
@@ -236,6 +283,7 @@ func (s Service) StartInstances(ticketID string) ([]model.InstanceState, error) 
 	if err != nil {
 		_ = s.mark(ticket, model.TicketError)
 		_ = s.event(ticket.ID, "ERROR", err.Error())
+		startErr = err
 		return nil, err
 	}
 	if ticket.Status == model.TicketOpen || ticket.Status == model.TicketError {

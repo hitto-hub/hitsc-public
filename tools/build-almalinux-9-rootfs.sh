@@ -14,6 +14,9 @@ WORK_DIR="${WORK_DIR:-}"
 KEEP_WORK="${KEEP_WORK:-0}"
 KEEP_OUTPUT_ON_FAILURE="${KEEP_OUTPUT_ON_FAILURE:-0}"
 CHECK_GPG="${CHECK_GPG:-1}"
+ENABLE_REUNIQUE_WAIT="${ENABLE_REUNIQUE_WAIT:-0}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HITSC_REPO_DIR="${HITSC_REPO_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 
 PACKAGES=(
   bash
@@ -30,6 +33,7 @@ PACKAGES=(
   procps-ng
   curl
   ca-certificates
+  bash-completion
   vim-minimal
   psmisc
   sudo
@@ -85,6 +89,22 @@ write_file() {
   shift
   install -D -m 0644 /dev/null "${path}"
   printf '%s\n' "$@" >"${path}"
+}
+
+install_bash_completion_profile() {
+  write_file "${ROOT_DIR}/etc/profile.d/hitsc-bash-completion.sh" \
+    "# Enable bash completion for interactive HITSC guest shells." \
+    "[ -n \"\${BASH_VERSION:-}\" ] || return 0" \
+    "case \"\$-\" in" \
+    "  *i*) ;;" \
+    "  *) return 0 ;;" \
+    "esac" \
+    "" \
+    "if [ -r /usr/share/bash-completion/bash_completion ]; then" \
+    "  . /usr/share/bash-completion/bash_completion" \
+    "elif [ -r /etc/bash_completion ]; then" \
+    "  . /etc/bash_completion" \
+    "fi"
 }
 
 dnf_installroot() {
@@ -205,6 +225,11 @@ systemctl --root="${ROOT_DIR}" enable sshd.service >/dev/null
 systemctl --root="${ROOT_DIR}" enable nginx.service >/dev/null
 systemctl --root="${ROOT_DIR}" enable rsyslog.service >/dev/null
 systemctl --root="${ROOT_DIR}" enable serial-getty@ttyS0.service >/dev/null
+install_bash_completion_profile
+
+if [[ "${ENABLE_REUNIQUE_WAIT}" == "1" ]]; then
+  "${HITSC_REPO_DIR}/tools/install-reunique-wait-rootfs.sh" "${ROOT_DIR}"
+fi
 
 for unit in dnf-makecache.timer dnf-makecache.service; do
   systemctl --root="${ROOT_DIR}" disable "${unit}" >/dev/null 2>&1 || true

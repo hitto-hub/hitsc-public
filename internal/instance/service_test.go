@@ -20,6 +20,70 @@ type fakeRuntime struct {
 	stopped bool
 }
 
+func TestNewServiceSelectsRootFSBackend(t *testing.T) {
+	svc := NewService(config.Config{
+		DataDir:        t.TempDir(),
+		FirecrackerBin: "firecracker",
+		WorkerName:     "worker-test",
+		RootFSBackend:  "reflink",
+	}, nil)
+	if svc.RootFS.Name() != "reflink" {
+		t.Fatalf("RootFS backend = %q, want reflink", svc.RootFS.Name())
+	}
+
+	fields := svc.instanceBenchFields(&model.Problem{ID: "smoke-001"}, &model.InstanceState{
+		TicketID:   "tkt-test",
+		InstanceID: "tkt-test-g1",
+	})
+	if fields["rootfs_backend"] != "reflink" {
+		t.Fatalf("rootfs_backend field = %q, want reflink", fields["rootfs_backend"])
+	}
+}
+
+func TestNewServiceInvalidRootFSBackendFailsOnProvision(t *testing.T) {
+	svc := NewService(config.Config{
+		DataDir:        t.TempDir(),
+		FirecrackerBin: "firecracker",
+		WorkerName:     "worker-test",
+		RootFSBackend:  "overlayfs",
+	}, nil)
+
+	_, err := svc.RootFS.Provision(context.Background(), "", "")
+	if err == nil {
+		t.Fatal("expected invalid backend error")
+	}
+	if !strings.Contains(err.Error(), "unknown rootfs backend") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestApplyRuntimeDerivedFieldsPersistsSnapshotReadyPoint(t *testing.T) {
+	svc := NewService(config.Config{
+		DataDir:               t.TempDir(),
+		FirecrackerBin:        "firecracker",
+		RuntimeBackend:        "snapshot-restore",
+		SnapshotID:            "snap-test",
+		SnapshotProfile:       model.SnapshotProfileReunique,
+		SnapshotReadyPoint:    model.SnapshotReadyPointReuniqueWaiting,
+		SnapshotRootFS:        "/snap/rootfs.ext4",
+		SnapshotState:         "/snap/snapshot.state",
+		SnapshotMemory:        "/snap/snapshot.mem",
+		SnapshotIdentityDrive: "/snap/identity.ext4",
+	}, nil)
+	state := &model.InstanceState{RootFSPath: filepath.Join(t.TempDir(), "rootfs.ext4")}
+	svc.applyRuntimeDerivedFields(&model.Problem{}, state)
+
+	if state.SnapshotReadyPoint != model.SnapshotReadyPointReuniqueWaiting {
+		t.Fatalf("SnapshotReadyPoint = %q", state.SnapshotReadyPoint)
+	}
+	if state.SnapshotProfile != model.SnapshotProfileReunique {
+		t.Fatalf("SnapshotProfile = %q", state.SnapshotProfile)
+	}
+	if state.SnapshotID != "snap-test" {
+		t.Fatalf("SnapshotID = %q", state.SnapshotID)
+	}
+}
+
 func (r *fakeRuntime) Start(context.Context, *model.Problem, *model.InstanceState) (int, error) {
 	r.alive = true
 	return 12345, nil
@@ -390,6 +454,70 @@ func TestStatusKeepsStartingWhenAliveReadinessFailsAfterGracePeriod(t *testing.T
 	}
 	if loaded.Status != model.StatusStarting {
 		t.Fatalf("state.json status was not persisted: %s", loaded.Status)
+	}
+}
+
+func TestStatusKeepsStartingWhenReuniqueMarkerIsMissing(t *testing.T) {
+	dataDir := t.TempDir()
+	ticketID := "tkt-20260529-013245-a8f3c9"
+	state := writeTestState(t, dataDir, ticketID, model.StatusRunning)
+	state.StartedAt = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	state.SnapshotReadyPoint = model.SnapshotReadyPointReuniqueWaiting
+	oldLog := []byte(model.ReuniqueReadyMarker + " old-start\n")
+	if err := os.WriteFile(state.StderrLog, oldLog, 0644); err != nil {
+		t.Fatal(err)
+	}
+	state.StderrLogOffset = int64(len(oldLog))
+	if err := store.WriteState(filepath.Join(dataDir, "instances", ticketID, "state.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	rt := &fakeRuntime{alive: true}
+	svc := NewService(config.Config{DataDir: dataDir, FirecrackerBin: "firecracker", WorkerName: "worker-test"}, nil)
+	svc.Runtime = rt
+	svc.VerifyNetwork = func(context.Context, *model.InstanceState) (*model.NetworkVerifyResult, error) {
+		return &model.NetworkVerifyResult{ExpectedTapName: state.TapName}, nil
+	}
+	svc.CheckReady = func(context.Context, *model.InstanceState, time.Duration) (*model.ReadinessResult, error) {
+		return &model.ReadinessResult{SSHReachable: true}, nil
+	}
+
+	got, err := svc.Status("nginx-001", ticketID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.StatusStarting {
+		t.Fatalf("expected STARTING, got %s", got.Status)
+	}
+}
+
+func TestStatusMarksRunningWhenReuniqueMarkerExists(t *testing.T) {
+	dataDir := t.TempDir()
+	ticketID := "tkt-20260529-013245-a8f3c9"
+	state := writeTestState(t, dataDir, ticketID, model.StatusStarting)
+	state.StartedAt = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	state.SnapshotReadyPoint = model.SnapshotReadyPointReuniqueWaiting
+	if err := os.WriteFile(state.StdoutLog, []byte(model.ReuniqueReadyMarker+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteState(filepath.Join(dataDir, "instances", ticketID, "state.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	rt := &fakeRuntime{alive: true}
+	svc := NewService(config.Config{DataDir: dataDir, FirecrackerBin: "firecracker", WorkerName: "worker-test"}, nil)
+	svc.Runtime = rt
+	svc.VerifyNetwork = func(context.Context, *model.InstanceState) (*model.NetworkVerifyResult, error) {
+		return &model.NetworkVerifyResult{ExpectedTapName: state.TapName}, nil
+	}
+	svc.CheckReady = func(context.Context, *model.InstanceState, time.Duration) (*model.ReadinessResult, error) {
+		return &model.ReadinessResult{SSHReachable: true}, nil
+	}
+
+	got, err := svc.Status("nginx-001", ticketID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.StatusRunning {
+		t.Fatalf("expected RUNNING, got %s", got.Status)
 	}
 }
 
@@ -821,6 +949,238 @@ func TestReleasePublishedPortsUpdatesStateJSON(t *testing.T) {
 	}
 }
 
+func TestDestroySingleVMRemovesArtifactsWithoutRecreatingStateJSON(t *testing.T) {
+	dataDir := t.TempDir()
+	writeMinimalProblem(t, dataDir, "nginx-001")
+	cfg := config.Config{DataDir: dataDir, FirecrackerBin: "firecracker", WorkerName: "worker-test"}
+	st, err := store.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p, err := model.LoadProblem(filepath.Join(dataDir, "problems", "nginx-001", "problem.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertProblem(p); err != nil {
+		t.Fatal(err)
+	}
+
+	ticketID := "tkt-20260529-013245-a8f3c9"
+	if err := st.InsertTicket(&model.Ticket{
+		ID:        ticketID,
+		ProblemID: "nginx-001",
+		Status:    model.TicketActive,
+		CreatedAt: "2026-05-29T01:32:45Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state := writeTestState(t, dataDir, ticketID, model.StatusRunning)
+	state.Namespace = GenerateNamespaceName(ticketID)
+	if err := store.WriteState(filepath.Join(dataDir, "instances", ticketID, "state.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertInstance(state); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &fakeRuntime{alive: true}
+	svc := NewService(cfg, st)
+	svc.Runtime = rt
+	svc.TAP = &fakeTAP{}
+	svc.Namespace = &fakeNamespace{}
+	svc.NAT = &fakeNAT{}
+	svc.PortForward = &fakePortForward{}
+
+	if err := svc.Destroy("nginx-001", ticketID, false); err != nil {
+		t.Fatal(err)
+	}
+	if !rt.stopped {
+		t.Fatalf("expected runtime stop to be called")
+	}
+	instanceDir := filepath.Join(dataDir, "instances", ticketID)
+	if _, err := os.Stat(instanceDir); !os.IsNotExist(err) {
+		t.Fatalf("instance dir should stay removed after destroy, stat err=%v", err)
+	}
+	got, err := st.GetInstance(state.InstanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.StatusDestroyed || got.PID != 0 || got.DestroyedAt == "" {
+		t.Fatalf("instance DB record was not finalized as DESTROYED: %+v", got)
+	}
+}
+
+func TestDestroySingleVMKeepLogsRemovesStateJSONAndKeepsLogs(t *testing.T) {
+	dataDir := t.TempDir()
+	writeMinimalProblem(t, dataDir, "nginx-001")
+	cfg := config.Config{DataDir: dataDir, FirecrackerBin: "firecracker", WorkerName: "worker-test"}
+	st, err := store.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p, err := model.LoadProblem(filepath.Join(dataDir, "problems", "nginx-001", "problem.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertProblem(p); err != nil {
+		t.Fatal(err)
+	}
+
+	ticketID := "tkt-20260529-013245-a8f3c9"
+	if err := st.InsertTicket(&model.Ticket{
+		ID:        ticketID,
+		ProblemID: "nginx-001",
+		Status:    model.TicketActive,
+		CreatedAt: "2026-05-29T01:32:45Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state := writeTestState(t, dataDir, ticketID, model.StatusRunning)
+	state.Namespace = GenerateNamespaceName(ticketID)
+	for _, path := range []string{state.RootFSPath, state.SocketPath, state.ConfigPath, state.StdoutLog, state.StderrLog, state.MetricsFIFO} {
+		if err := os.WriteFile(path, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.WriteState(filepath.Join(dataDir, "instances", ticketID, "state.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertInstance(state); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(cfg, st)
+	svc.Runtime = &fakeRuntime{alive: true}
+	svc.TAP = &fakeTAP{}
+	svc.Namespace = &fakeNamespace{}
+	svc.NAT = &fakeNAT{}
+	svc.PortForward = &fakePortForward{}
+
+	if err := svc.Destroy("nginx-001", ticketID, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{state.RootFSPath, state.SocketPath, state.ConfigPath, state.MetricsFIFO, filepath.Join(dataDir, "instances", ticketID, "state.json")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed, stat err=%v", path, err)
+		}
+	}
+	for _, path := range []string{state.StdoutLog, state.StderrLog} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("expected log %s to remain: %v", path, err)
+		}
+	}
+	got, err := st.GetInstance(state.InstanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.StatusDestroyed || got.PID != 0 || got.DestroyedAt == "" {
+		t.Fatalf("instance DB record was not finalized as DESTROYED: %+v", got)
+	}
+}
+
+func TestDestroyAllRemovesTopologyArtifactsWithoutRecreatingStateJSON(t *testing.T) {
+	dataDir := t.TempDir()
+	problemID := "web-client-001"
+	problemDir := filepath.Join(dataDir, "problems", problemID)
+	if err := os.MkdirAll(problemDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	problemYAML := `
+id: web-client-001
+title: web client broken
+image:
+  kernel: ` + filepath.Join(dataDir, "kernels", "vmlinux") + `
+  rootfs_template: ` + filepath.Join(problemDir, "rootfs.base.ext4") + `
+network:
+  guest_ip: 172.16.30.2
+  host_ip: 172.16.30.1
+scoring:
+  command: /bin/true
+topology:
+  networks:
+    - name: mgmt
+      mode: bridge
+      cidr: 10.30.1.0/24
+      host_ip: 10.30.1.1
+  nodes:
+    - name: server
+      interfaces:
+        - name: eth0
+          network: mgmt
+          guest_ip: 10.30.1.2
+          management: true
+    - name: client
+      interfaces:
+        - name: eth0
+          network: mgmt
+          guest_ip: 10.30.1.3
+          management: true
+`
+	if err := os.WriteFile(filepath.Join(problemDir, "problem.yaml"), []byte(problemYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{DataDir: dataDir, FirecrackerBin: "firecracker", WorkerName: "worker-test"}
+	st, err := store.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p, err := model.LoadProblem(filepath.Join(problemDir, "problem.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertProblem(p); err != nil {
+		t.Fatal(err)
+	}
+
+	ticketID := "tkt-20260529-013245-a8f3c9"
+	if err := st.InsertTicket(&model.Ticket{
+		ID:        ticketID,
+		ProblemID: problemID,
+		Status:    model.TicketActive,
+		CreatedAt: "2026-05-29T01:32:45Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	states := []*model.InstanceState{
+		writeTestNodeState(t, dataDir, problemID, ticketID, "server", "10.30.1.2"),
+		writeTestNodeState(t, dataDir, problemID, ticketID, "client", "10.30.1.3"),
+	}
+	for _, state := range states {
+		if err := st.UpsertInstance(state); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc := NewService(cfg, st)
+	svc.Runtime = &fakeRuntime{alive: true}
+	svc.TAP = &fakeTAP{}
+	svc.Bridge = &fakeBridge{}
+	svc.Namespace = &fakeNamespace{}
+	svc.NAT = &fakeNAT{}
+	svc.PortForward = &fakePortForward{}
+
+	if err := svc.DestroyAll(problemID, ticketID, false); err != nil {
+		t.Fatal(err)
+	}
+	instanceDir := filepath.Join(dataDir, "instances", ticketID)
+	if _, err := os.Stat(instanceDir); !os.IsNotExist(err) {
+		t.Fatalf("topology instance dir should stay removed after destroy, stat err=%v", err)
+	}
+	for _, state := range states {
+		got, err := st.GetInstance(state.InstanceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != model.StatusDestroyed || got.PID != 0 || got.DestroyedAt == "" {
+			t.Fatalf("node DB record was not finalized as DESTROYED: %+v", got)
+		}
+	}
+}
+
 func TestCreateCopiesRootFSAndWritesState(t *testing.T) {
 	dataDir := t.TempDir()
 	problemDir := filepath.Join(dataDir, "problems", "nginx-001")
@@ -1071,6 +1431,64 @@ func writeTestState(t *testing.T, dataDir, ticketID string, status model.Instanc
 		CreatedAt:   "2026-05-29T01:32:45Z",
 	}
 	if err := store.WriteState(filepath.Join(instanceDir, "state.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func writeTestNodeState(t *testing.T, dataDir, problemID, ticketID, nodeName, guestIP string) *model.InstanceState {
+	t.Helper()
+	nodeDir := filepath.Join(dataDir, "instances", ticketID, "nodes", nodeName)
+	if err := os.MkdirAll(nodeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	instanceID := InstanceIDForNode(ticketID, nodeName, 1)
+	bridgeName := GenerateBridgeNameForNetwork(ticketID, "mgmt")
+	tapName := GenerateTapName(instanceID + "-eth0")
+	hostIP := "10.30.1.1"
+	state := &model.InstanceState{
+		InstanceID:  instanceID,
+		TicketID:    ticketID,
+		ProblemID:   problemID,
+		NodeName:    nodeName,
+		Status:      model.StatusRunning,
+		Worker:      "worker-test",
+		Generation:  1,
+		RootFSPath:  filepath.Join(nodeDir, "rootfs.ext4"),
+		KernelPath:  filepath.Join(dataDir, "kernels", "vmlinux"),
+		SocketPath:  filepath.Join(nodeDir, "firecracker.socket"),
+		ConfigPath:  filepath.Join(nodeDir, "firecracker.json"),
+		StdoutLog:   filepath.Join(nodeDir, "stdout.log"),
+		StderrLog:   filepath.Join(nodeDir, "stderr.log"),
+		MetricsFIFO: filepath.Join(nodeDir, "metrics.fifo"),
+		Namespace:   GenerateNamespaceName(ticketID),
+		BridgeName:  bridgeName,
+		TapName:     tapName,
+		GuestMAC:    GenerateGuestMACForIP(guestIP, instanceID),
+		GuestIP:     guestIP,
+		HostIP:      hostIP,
+		Prefix:      24,
+		SSHUser:     "root",
+		SSHPort:     22,
+		PID:         12345,
+		CreatedAt:   "2026-05-29T01:32:45Z",
+		NICs: []model.InstanceNICState{
+			{
+				Name:       "eth0",
+				Network:    "mgmt",
+				BridgeName: bridgeName,
+				TapName:    tapName,
+				GuestMAC:   GenerateGuestMACForIP(guestIP, instanceID+"-eth0"),
+				GuestIP:    guestIP,
+				HostIP:     hostIP,
+				CIDR:       guestIP + "/24",
+				Prefix:     24,
+				Management: true,
+			},
+		},
+	}
+	state.GuestMAC = state.NICs[0].GuestMAC
+	if err := store.WriteState(filepath.Join(nodeDir, "state.json"), state); err != nil {
 		t.Fatal(err)
 	}
 	return state

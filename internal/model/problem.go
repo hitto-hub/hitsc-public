@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"strconv"
@@ -11,6 +12,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 )
+
+const MaxProblemYAMLBytes int64 = 1 << 20
 
 type Problem struct {
 	ID          string `yaml:"id" json:"id"`
@@ -24,6 +27,7 @@ type Problem struct {
 	Network  NetworkConfig  `yaml:"network" json:"network"`
 	Topology TopologyConfig `yaml:"topology" json:"topology,omitempty"`
 	Publish  PublishConfig  `yaml:"publish" json:"publish,omitempty"`
+	Build    *BuildConfig   `yaml:"build" json:"build,omitempty"`
 	Scoring  ScoringConfig  `yaml:"scoring" json:"scoring"`
 	Reset    ResetConfig    `yaml:"reset" json:"reset"`
 	Security SecurityConfig `yaml:"security" json:"security"`
@@ -104,6 +108,28 @@ type PublishPortConfig struct {
 	Bind          string             `yaml:"bind" json:"bind"`
 }
 
+const (
+	BuildBackendShell          = "shell"
+	BuildBackendAnsibleRootFS  = "ansible-rootfs"
+	DefaultBuildTimeoutSeconds = 1800
+)
+
+type BuildConfig struct {
+	Backend        string                     `yaml:"backend" json:"backend,omitempty"`
+	BaseRootFS     string                     `yaml:"base_rootfs" json:"base_rootfs,omitempty"`
+	Playbook       string                     `yaml:"playbook" json:"playbook,omitempty"`
+	TimeoutSeconds int                        `yaml:"timeout_seconds" json:"timeout_seconds,omitempty"`
+	RootFSBackend  string                     `yaml:"rootfs_backend" json:"rootfs_backend,omitempty"`
+	Nodes          map[string]BuildNodeConfig `yaml:"nodes" json:"nodes,omitempty"`
+}
+
+type BuildNodeConfig struct {
+	BaseRootFS     string `yaml:"base_rootfs" json:"base_rootfs,omitempty"`
+	Playbook       string `yaml:"playbook" json:"playbook,omitempty"`
+	TimeoutSeconds int    `yaml:"timeout_seconds" json:"timeout_seconds,omitempty"`
+	RootFSBackend  string `yaml:"rootfs_backend" json:"rootfs_backend,omitempty"`
+}
+
 type PublishedPortValue struct {
 	Raw string
 }
@@ -111,6 +137,15 @@ type PublishedPortValue struct {
 const (
 	DefaultPublishedPortRangeStart = 22000
 	DefaultPublishedPortRangeEnd   = 22999
+)
+
+const (
+	DefaultTopologyNetworkName    = "mgmt"
+	DefaultTopologyNetworkPurpose = "management"
+	DefaultTopologyNodeName       = "default"
+	DefaultTopologyNodeRole       = "server"
+	DefaultTopologyInterfaceName  = "eth0"
+	DefaultTopologyNetworkMode    = "bridge"
 )
 
 type ScoringConfig struct {
@@ -166,7 +201,7 @@ func (p PublishedPortValue) Port() (int, bool, error) {
 }
 
 func LoadProblem(path string) (*Problem, error) {
-	b, err := os.ReadFile(path)
+	b, err := readRegularFileLimited(path, MaxProblemYAMLBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -181,6 +216,32 @@ func LoadProblem(path string) (*Problem, error) {
 		return nil, err
 	}
 	return &p, nil
+}
+
+func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("%s is too large: %d bytes > %d bytes", path, info.Size(), maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, fmt.Errorf("%s is too large: exceeds %d bytes", path, maxBytes)
+	}
+	return b, nil
 }
 
 func (p *Problem) ApplyDefaults() {
@@ -273,6 +334,7 @@ func (p *Problem) ApplyDefaults() {
 			port.PublishedPort.Raw = "auto"
 		}
 	}
+	p.applyBuildDefaults()
 }
 
 func (p Problem) Validate() error {
@@ -330,14 +392,137 @@ func (p Problem) Validate() error {
 			return err
 		}
 	}
+	if err := p.validateBuild(); err != nil {
+		return err
+	}
 	if err := p.validatePublish(); err != nil {
 		return err
 	}
 	return nil
 }
 
+func (p *Problem) applyBuildDefaults() {
+	if p.Build == nil {
+		return
+	}
+	if p.Build.Backend == "" {
+		if p.Build.BaseRootFS != "" || p.Build.Playbook != "" || len(p.Build.Nodes) > 0 {
+			p.Build.Backend = BuildBackendAnsibleRootFS
+		} else {
+			p.Build.Backend = BuildBackendShell
+		}
+	}
+	if p.Build.TimeoutSeconds == 0 {
+		p.Build.TimeoutSeconds = DefaultBuildTimeoutSeconds
+	}
+	for nodeName, node := range p.Build.Nodes {
+		if node.BaseRootFS == "" {
+			node.BaseRootFS = p.Build.BaseRootFS
+		}
+		if node.Playbook == "" {
+			node.Playbook = p.Build.Playbook
+		}
+		if node.TimeoutSeconds == 0 {
+			node.TimeoutSeconds = p.Build.TimeoutSeconds
+		}
+		if node.RootFSBackend == "" {
+			node.RootFSBackend = p.Build.RootFSBackend
+		}
+		p.Build.Nodes[nodeName] = node
+	}
+}
+
+func (p Problem) BuildBackend() string {
+	if p.Build == nil || p.Build.Backend == "" {
+		return BuildBackendShell
+	}
+	return p.Build.Backend
+}
+
+func (p Problem) EffectiveBuildNode(nodeName string) BuildNodeConfig {
+	if p.Build == nil {
+		return BuildNodeConfig{}
+	}
+	cfg := BuildNodeConfig{
+		BaseRootFS:     p.Build.BaseRootFS,
+		Playbook:       p.Build.Playbook,
+		TimeoutSeconds: p.Build.TimeoutSeconds,
+		RootFSBackend:  p.Build.RootFSBackend,
+	}
+	if node, ok := p.Build.Nodes[nodeName]; ok {
+		if node.BaseRootFS != "" {
+			cfg.BaseRootFS = node.BaseRootFS
+		}
+		if node.Playbook != "" {
+			cfg.Playbook = node.Playbook
+		}
+		if node.TimeoutSeconds != 0 {
+			cfg.TimeoutSeconds = node.TimeoutSeconds
+		}
+		if node.RootFSBackend != "" {
+			cfg.RootFSBackend = node.RootFSBackend
+		}
+	}
+	if cfg.TimeoutSeconds == 0 {
+		cfg.TimeoutSeconds = DefaultBuildTimeoutSeconds
+	}
+	return cfg
+}
+
 func (p Problem) IsMultiVM() bool {
 	return len(p.Topology.Nodes) > 0
+}
+
+// EffectiveTopology returns a canonical topology view of the problem.
+//
+// Topology problems already use the canonical representation. Single-VM
+// problems keep their compact top-level image/runtime/network YAML, but are
+// represented here as one management network, one node, and one eth0
+// interface. Runtime lifecycle code may still keep separate single-VM and
+// topology paths while callers that only need a logical network/node view can
+// use this method.
+func (p Problem) EffectiveTopology() TopologyConfig {
+	if p.IsMultiVM() {
+		return p.Topology
+	}
+
+	cidr := ""
+	if hostIP, err := netip.ParseAddr(p.Network.HostIP); err == nil && hostIP.Is4() && p.Network.Prefix >= 1 && p.Network.Prefix <= 32 {
+		cidr = netip.PrefixFrom(hostIP, p.Network.Prefix).Masked().String()
+	}
+
+	return TopologyConfig{
+		Networks: []TopologyNetworkConfig{
+			{
+				Name:    DefaultTopologyNetworkName,
+				Mode:    DefaultTopologyNetworkMode,
+				CIDR:    cidr,
+				HostIP:  p.Network.HostIP,
+				Purpose: DefaultTopologyNetworkPurpose,
+				NAT:     p.Network.NAT,
+			},
+		},
+		Nodes: []TopologyNodeConfig{
+			{
+				Name:    DefaultTopologyNodeName,
+				Role:    DefaultTopologyNodeRole,
+				Image:   p.Image,
+				Runtime: p.Runtime,
+				Interfaces: []TopologyInterfaceConfig{
+					{
+						Name:        DefaultTopologyInterfaceName,
+						Network:     DefaultTopologyNetworkName,
+						GuestIP:     p.Network.GuestIP,
+						GuestMAC:    p.Network.GuestMAC,
+						Management:  true,
+						SSHUser:     p.Network.SSHUser,
+						SSHPort:     p.Network.SSHPort,
+						SSHPassword: p.Network.SSHPassword,
+					},
+				},
+			},
+		},
+	}
 }
 
 func (p Problem) validateTopology() error {
@@ -484,6 +669,63 @@ func (p Problem) validateTopology() error {
 		}
 	}
 	return nil
+}
+
+func (p Problem) validateBuild() error {
+	if p.Build == nil {
+		return nil
+	}
+	switch p.Build.Backend {
+	case BuildBackendShell:
+		return nil
+	case BuildBackendAnsibleRootFS:
+	default:
+		return fmt.Errorf("build.backend %q is not supported; supported: shell, ansible-rootfs", p.Build.Backend)
+	}
+	if p.Build.TimeoutSeconds < 1 {
+		return fmt.Errorf("build.timeout_seconds must be >= 1")
+	}
+	if p.Build.RootFSBackend != "" && !validRootFSBuildBackend(p.Build.RootFSBackend) {
+		return fmt.Errorf("build.rootfs_backend %q is not supported; supported: current, copy, reflink", p.Build.RootFSBackend)
+	}
+
+	nodeNames := map[string]bool{}
+	for _, node := range p.EffectiveTopology().Nodes {
+		nodeNames[node.Name] = true
+	}
+	for nodeName, node := range p.Build.Nodes {
+		if !nodeNames[nodeName] {
+			return fmt.Errorf("build.nodes.%s does not match any topology node", nodeName)
+		}
+		if node.TimeoutSeconds < 0 {
+			return fmt.Errorf("build.nodes.%s.timeout_seconds must be >= 1 when set", nodeName)
+		}
+		if node.RootFSBackend != "" && !validRootFSBuildBackend(node.RootFSBackend) {
+			return fmt.Errorf("build.nodes.%s.rootfs_backend %q is not supported; supported: current, copy, reflink", nodeName, node.RootFSBackend)
+		}
+	}
+	for _, node := range p.EffectiveTopology().Nodes {
+		cfg := p.EffectiveBuildNode(node.Name)
+		if cfg.BaseRootFS == "" {
+			return fmt.Errorf("build.base_rootfs or build.nodes.%s.base_rootfs is required for ansible-rootfs", node.Name)
+		}
+		if cfg.Playbook == "" {
+			return fmt.Errorf("build.playbook or build.nodes.%s.playbook is required for ansible-rootfs", node.Name)
+		}
+		if cfg.TimeoutSeconds < 1 {
+			return fmt.Errorf("build timeout for node %s must be >= 1", node.Name)
+		}
+	}
+	return nil
+}
+
+func validRootFSBuildBackend(backend string) bool {
+	switch backend {
+	case "", "current", "copy", "reflink":
+		return true
+	default:
+		return false
+	}
 }
 
 func (p Problem) validatePublish() error {

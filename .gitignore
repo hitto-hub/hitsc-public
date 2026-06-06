@@ -11,8 +11,12 @@ examples/problems/*/secrets/
 /README.md
 /docs/*.md
 /docs/**/*.md
+docs/design/webui/prototypes
 /examples/problems/*
 !/examples/problems/smoke-001/
 !/examples/problems/smoke-001/**
 !/examples/problems/nginx-001/
 !/examples/problems/nginx-001/**
+__pycache__/
+.github/
+ISSUES.md

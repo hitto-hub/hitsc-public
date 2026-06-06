@@ -41,3 +41,15 @@ func TestNATUplinkUsesCGNAT30(t *testing.T) {
 		t.Fatalf("uplink root address is outside CGNAT range: %s", rootIP)
 	}
 }
+
+func TestTicketUplinkCIDRMatchesNATUplinkRange(t *testing.T) {
+	prefix := netip.MustParsePrefix(TicketUplinkCIDR)
+	if prefix.String() != "100.64.0.0/10" {
+		t.Fatalf("unexpected ticket uplink CIDR: %s", TicketUplinkCIDR)
+	}
+
+	rootIP, nsIP, _ := NATUplink("tkt-20260529-013245-a8f3c9")
+	if !prefix.Contains(netip.MustParseAddr(rootIP)) || !prefix.Contains(netip.MustParseAddr(nsIP)) {
+		t.Fatalf("NAT uplink addresses are outside %s: root=%s ns=%s", TicketUplinkCIDR, rootIP, nsIP)
+	}
+}

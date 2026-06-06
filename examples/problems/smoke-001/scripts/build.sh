@@ -14,8 +14,8 @@ if [[ ! -f "${BASE_ROOTFS}" ]]; then
   cat >&2 <<EOF
 base rootfs is missing: ${BASE_ROOTFS}
 
-Set BASE_ROOTFS=/path/to/quickstart-rootfs.ext4 and rerun:
-  BASE_ROOTFS=/var/lib/hitsc-firecracker/rootfs/hello-rootfs.ext4 hitsc problem build smoke-001
+Set BASE_ROOTFS to the quickstart rootfs path and rerun:
+  BASE_ROOTFS="${BASE_ROOTFS}" hitsc problem build smoke-001
 EOF
   exit 1
 fi

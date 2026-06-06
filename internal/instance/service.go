@@ -2,23 +2,19 @@ package instance
 
 import (
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/hitto/hitsc/internal/bench"
 	"github.com/hitto/hitsc/internal/config"
-	"github.com/hitto/hitsc/internal/firecracker"
 	"github.com/hitto/hitsc/internal/fsutil"
 	"github.com/hitto/hitsc/internal/model"
 	"github.com/hitto/hitsc/internal/network"
 	problemsvc "github.com/hitto/hitsc/internal/problem"
+	"github.com/hitto/hitsc/internal/rootfs"
 	"github.com/hitto/hitsc/internal/runtime"
 	"github.com/hitto/hitsc/internal/safety"
 	"github.com/hitto/hitsc/internal/scoring"
@@ -70,6 +66,7 @@ type Service struct {
 	Store         *store.Store
 	Problems      problemsvc.Service
 	Runtime       runtime.Runtime
+	RootFS        rootfs.Provisioner
 	TAP           TAPManager
 	Bridge        BridgeManager
 	Namespace     NamespaceManager
@@ -83,12 +80,17 @@ type Service struct {
 
 func NewService(cfg config.Config, st *store.Store) Service {
 	problems := problemsvc.NewService(cfg, st)
-	rt := runtime.NewDirectFirecrackerRuntime(cfg.FirecrackerBin)
+	rt := runtime.NewBackend(cfg.RuntimeBackend, cfg.FirecrackerBin, cfg.SnapshotState, cfg.SnapshotMemory)
+	rootFS, err := rootfs.New(cfg.RootFSBackend)
+	if err != nil {
+		rootFS = rootfs.NewInvalid(cfg.RootFSBackend, err)
+	}
 	return Service{
 		Config:        cfg,
 		Store:         st,
 		Problems:      problems,
 		Runtime:       rt,
+		RootFS:        rootFS,
 		TAP:           network.NewTAPManager(),
 		Bridge:        network.NewBridgeManager(),
 		Namespace:     network.NewNamespaceManager(),
@@ -99,176 +101,6 @@ func NewService(cfg config.Config, st *store.Store) Service {
 		CheckReady:    network.WaitForSSH,
 		ReadyTimeout:  30 * time.Second,
 	}
-}
-
-func (s Service) verifyNetwork(ctx context.Context, state *model.InstanceState) (*model.NetworkVerifyResult, error) {
-	if s.VerifyNetwork != nil {
-		return s.VerifyNetwork(ctx, state)
-	}
-	return network.VerifyNetwork(ctx, state)
-}
-
-func (s Service) checkReady(ctx context.Context, state *model.InstanceState, timeout time.Duration) (*model.ReadinessResult, error) {
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	if s.CheckReady != nil {
-		return s.CheckReady(ctx, state, timeout)
-	}
-	return network.WaitForSSH(ctx, state, timeout)
-}
-
-func (s Service) waitReady(ctx context.Context, state *model.InstanceState) (*model.ReadinessResult, error) {
-	return s.checkReady(ctx, state, s.ReadyTimeout)
-}
-
-func (s Service) readinessDeadlineExceeded(state *model.InstanceState) bool {
-	timeout := s.ReadyTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	if state.StartedAt == "" {
-		return false
-	}
-	startedAt, err := time.Parse(time.RFC3339, state.StartedAt)
-	if err != nil {
-		return true
-	}
-	return time.Since(startedAt) >= timeout
-}
-
-func (s Service) createTAP(name, hostIP string, prefix int) error {
-	if s.TAP == nil {
-		return fmt.Errorf("tap manager is not configured")
-	}
-	return s.TAP.Create(name, hostIP, prefix)
-}
-
-func (s Service) createTAPInNamespace(namespace, name, hostIP string, prefix int) error {
-	if s.TAP == nil {
-		return fmt.Errorf("tap manager is not configured")
-	}
-	return s.TAP.CreateInNamespace(namespace, name, hostIP, prefix)
-}
-
-func (s Service) createTAPForBridge(name, bridgeName string) error {
-	if s.TAP == nil {
-		return fmt.Errorf("tap manager is not configured")
-	}
-	return s.TAP.CreateForBridge(name, bridgeName)
-}
-
-func (s Service) createTAPForBridgeInNamespace(namespace, name, bridgeName string) error {
-	if s.TAP == nil {
-		return fmt.Errorf("tap manager is not configured")
-	}
-	return s.TAP.CreateForBridgeInNamespace(namespace, name, bridgeName)
-}
-
-func (s Service) deleteTAP(name string) error {
-	if s.TAP == nil {
-		return nil
-	}
-	return s.TAP.Delete(name)
-}
-
-func (s Service) deleteTAPInNamespace(namespace, name string) error {
-	if s.TAP == nil {
-		return nil
-	}
-	return s.TAP.DeleteInNamespace(namespace, name)
-}
-
-func (s Service) createBridge(name, hostIP string, prefix int) error {
-	if s.Bridge == nil {
-		return fmt.Errorf("bridge manager is not configured")
-	}
-	return s.Bridge.Create(name, hostIP, prefix)
-}
-
-func (s Service) createBridgeInNamespace(namespace, name, hostIP string, prefix int) error {
-	if s.Bridge == nil {
-		return fmt.Errorf("bridge manager is not configured")
-	}
-	return s.Bridge.CreateInNamespace(namespace, name, hostIP, prefix)
-}
-
-func (s Service) deleteBridge(name string) error {
-	if s.Bridge == nil {
-		return nil
-	}
-	return s.Bridge.Delete(name)
-}
-
-func (s Service) deleteBridgeInNamespace(namespace, name string) error {
-	if s.Bridge == nil {
-		return nil
-	}
-	return s.Bridge.DeleteInNamespace(namespace, name)
-}
-
-func (s Service) createNamespace(name string) error {
-	if s.Namespace == nil {
-		return fmt.Errorf("namespace manager is not configured")
-	}
-	return s.Namespace.Create(name)
-}
-
-func (s Service) deleteNamespace(name string) error {
-	if s.Namespace == nil {
-		return nil
-	}
-	return s.Namespace.Delete(name)
-}
-
-func (s Service) createNAT(namespace, ticketID string, guestCIDRs []string) error {
-	if len(guestCIDRs) == 0 {
-		return nil
-	}
-	if s.NAT == nil {
-		return fmt.Errorf("NAT manager is not configured")
-	}
-	return s.NAT.Create(namespace, ticketID, guestCIDRs)
-}
-
-func (s Service) deleteNAT(namespace, ticketID string) error {
-	if s.NAT == nil {
-		return nil
-	}
-	return s.NAT.Delete(namespace, ticketID)
-}
-
-func (s Service) createPortForwards(namespace, ticketID string, ports []model.PublishedPortState) error {
-	if len(ports) == 0 {
-		return nil
-	}
-	if s.PortForward == nil {
-		return fmt.Errorf("port forward manager is not configured")
-	}
-	return s.PortForward.Create(namespace, ticketID, ports)
-}
-
-func rememberError(first *error, err error) {
-	if err != nil && *first == nil {
-		*first = err
-	}
-}
-
-func withCleanupError(primary, cleanupErr error) error {
-	if cleanupErr == nil {
-		return primary
-	}
-	if primary == nil {
-		return fmt.Errorf("cleanup failed: %w", cleanupErr)
-	}
-	return errors.Join(primary, fmt.Errorf("cleanup failed: %w", cleanupErr))
-}
-
-func (s Service) deletePortForwards(namespace, ticketID string, ports []model.PublishedPortState) error {
-	if len(ports) == 0 || s.PortForward == nil {
-		return nil
-	}
-	return s.PortForward.Delete(namespace, ticketID, ports)
 }
 
 func (s Service) Create(problemID, ticketID string) (*model.InstanceState, error) {
@@ -304,15 +136,26 @@ func (s Service) Create(problemID, ticketID string) (*model.InstanceState, error
 	}
 
 	state := s.newState(p, ticketID, dir)
-	if err := fsutil.CopyRootFS(p.Image.RootFSTemplate, state.RootFSPath); err != nil {
+	s.applyRuntimeDerivedFields(p, state)
+	if err := s.provisionRootFS(context.Background(), p, state); err != nil {
 		return nil, err
 	}
-	if err := s.configureRootFS(state); err != nil {
+	if err := s.configureRootFSForCurrentRuntime(state); err != nil {
 		_ = safety.RemoveAllUnder(state.RootFSPath, s.Config.InstancesDir())
 		return nil, err
 	}
-	if err := writeFirecrackerConfig(p, state); err != nil {
+	if err := s.ensureIdentityDriveForCurrentRuntime(state); err != nil {
 		_ = safety.RemoveAllUnder(state.RootFSPath, s.Config.InstancesDir())
+		return nil, err
+	}
+	if err := bench.Do("firecracker_config_generate", s.instanceBenchFields(p, state), func() error {
+		return WriteFirecrackerConfig(p, state)
+	}); err != nil {
+		for _, path := range append([]string{state.RootFSPath}, extraDrivePaths(state)...) {
+			if path != "" {
+				_ = safety.RemoveAllUnder(path, s.Config.InstancesDir())
+			}
+		}
 		return nil, err
 	}
 	if err := s.persist(state); err != nil {
@@ -342,7 +185,9 @@ func (s Service) StartAll(problemID, ticketID string) ([]model.InstanceState, er
 		}
 	}
 	namespace := GenerateNamespaceName(ticketID)
-	if err := s.createNamespace(namespace); err != nil {
+	if err := bench.Do("network_namespace_create", map[string]string{"problem_id": p.ID, "ticket_id": ticketID, "namespace": namespace}, func() error {
+		return s.createNamespace(namespace)
+	}); err != nil {
 		return nil, err
 	}
 	bridgeNames := map[string]string{}
@@ -356,13 +201,18 @@ func (s Service) StartAll(problemID, ticketID string) ([]model.InstanceState, er
 		if err != nil {
 			return nil, withCleanupError(err, s.deleteNamespace(namespace))
 		}
-		if err := s.createBridgeInNamespace(namespace, bridgeName, n.HostIP, prefix); err != nil {
+		fields := map[string]string{"problem_id": p.ID, "ticket_id": ticketID, "namespace": namespace, "bridge": bridgeName, "network": n.Name}
+		if err := bench.Do("bridge_create", fields, func() error {
+			return s.createBridgeInNamespace(namespace, bridgeName, n.HostIP, prefix)
+		}); err != nil {
 			return nil, withCleanupError(err, s.deleteNamespace(namespace))
 		}
 		bridgeNames[n.Name] = bridgeName
 		createdBridges = append(createdBridges, bridgeName)
 	}
-	if err := s.createNAT(namespace, ticketID, topologyNATCIDRs(p)); err != nil {
+	if err := bench.Do("nat_setup", map[string]string{"problem_id": p.ID, "ticket_id": ticketID, "namespace": namespace}, func() error {
+		return s.createNAT(namespace, ticketID, topologyNATCIDRs(p))
+	}); err != nil {
 		var cleanupErr error
 		for _, bridgeName := range createdBridges {
 			rememberError(&cleanupErr, s.deleteBridgeInNamespace(namespace, bridgeName))
@@ -418,13 +268,21 @@ func (s Service) StartAll(problemID, ticketID string) ([]model.InstanceState, er
 			return nil, withCleanupError(err, s.cleanupMultiStartFailure(cleanupTargets, ticketID, namespace, createdBridges))
 		}
 		for _, nic := range state.NICs {
-			if err := s.createTAPForBridgeInNamespace(namespace, nic.TapName, nic.BridgeName); err != nil {
+			fields := s.instanceBenchFields(nodeProblem, state)
+			fields["nic"] = nic.Name
+			fields["tap"] = nic.TapName
+			fields["bridge"] = nic.BridgeName
+			if err := bench.Do("tap_create", fields, func() error {
+				return s.createTAPForBridgeInNamespace(namespace, nic.TapName, nic.BridgeName)
+			}); err != nil {
 				state.Status = model.StatusError
 				_ = s.persist(state)
 				return nil, withCleanupError(err, s.cleanupMultiStartFailure(cleanupTargets, ticketID, namespace, createdBridges))
 			}
 		}
-		if err := writeFirecrackerConfig(nodeProblem, state); err != nil {
+		if err := bench.Do("firecracker_config_generate", s.instanceBenchFields(nodeProblem, state), func() error {
+			return WriteFirecrackerConfig(nodeProblem, state)
+		}); err != nil {
 			state.Status = model.StatusError
 			_ = s.persist(state)
 			return nil, withCleanupError(err, s.cleanupMultiStartFailure(cleanupTargets, ticketID, namespace, createdBridges))
@@ -432,17 +290,28 @@ func (s Service) StartAll(problemID, ticketID string) ([]model.InstanceState, er
 
 		state.PID = 0
 		state.Status = model.StatusStarting
+		state.StdoutLogOffset = fileSizeOrZero(state.StdoutLog)
+		state.StderrLogOffset = fileSizeOrZero(state.StderrLog)
 		if err := s.persist(state); err != nil {
 			return nil, withCleanupError(err, s.cleanupMultiStartFailure(cleanupTargets, ticketID, namespace, createdBridges))
 		}
-		pid, err := s.Runtime.Start(context.Background(), nodeProblem, state)
-		if err != nil {
+		var pid int
+		if err := bench.Do("runtime_start", s.instanceBenchFields(nodeProblem, state), func() error {
+			var startErr error
+			pid, startErr = s.Runtime.Start(context.Background(), nodeProblem, state)
+			return startErr
+		}); err != nil {
 			state.Status = model.StatusError
 			_ = s.persist(state)
 			return nil, withCleanupError(err, s.cleanupMultiStartFailure(cleanupTargets, ticketID, namespace, createdBridges))
 		}
 		state.PID = pid
-		if verifyRes, verifyErr := s.verifyNetwork(context.Background(), state); verifyErr != nil {
+		var verifyRes *model.NetworkVerifyResult
+		if verifyErr := bench.Do("network_verify", s.instanceBenchFields(nodeProblem, state), func() error {
+			var err error
+			verifyRes, err = s.verifyNetwork(context.Background(), state)
+			return err
+		}); verifyErr != nil {
 			state.Status = model.StatusNetworkFailed
 			_ = s.persist(state)
 			err := fmt.Errorf("network verify failed for node %s: %w (diagnostics: %+v)", state.NodeName, verifyErr, verifyRes)
@@ -456,7 +325,9 @@ func (s Service) StartAll(problemID, ticketID string) ([]model.InstanceState, er
 		}
 	}
 
-	if err := s.applyPublishedPorts(p, states); err != nil {
+	if err := bench.Do("published_ports_setup", map[string]string{"problem_id": p.ID, "ticket_id": ticketID}, func() error {
+		return s.applyPublishedPorts(p, states)
+	}); err != nil {
 		return nil, withCleanupError(err, s.cleanupMultiStartFailure(cleanupTargets, ticketID, namespace, createdBridges))
 	}
 
@@ -525,6 +396,8 @@ func (s Service) Start(problemID, ticketID string) (*model.InstanceState, error)
 	}
 	state.PID = 0
 	state.Status = model.StatusStarting
+	state.StdoutLogOffset = fileSizeOrZero(state.StdoutLog)
+	state.StderrLogOffset = fileSizeOrZero(state.StderrLog)
 	if err := s.persist(state); err != nil {
 		return nil, err
 	}
@@ -532,34 +405,46 @@ func (s Service) Start(problemID, ticketID string) (*model.InstanceState, error)
 	if err := os.Remove(state.SocketPath); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	if err := s.createNamespace(state.Namespace); err != nil {
+	if err := bench.Do("network_namespace_create", s.instanceBenchFields(p, state), func() error {
+		return s.createNamespace(state.Namespace)
+	}); err != nil {
 		cleanupErr := s.cleanupSingleStartFailure(state, createdInStart || rootfsMissing)
 		state.Status = model.StatusError
 		_ = s.persist(state)
 		return nil, withCleanupError(err, cleanupErr)
 	}
-	if err := s.createTAPInNamespace(state.Namespace, state.TapName, state.HostIP, state.Prefix); err != nil {
+	if err := bench.Do("tap_create", s.instanceBenchFields(p, state), func() error {
+		return s.createTAPInNamespace(state.Namespace, state.TapName, state.HostIP, state.Prefix)
+	}); err != nil {
 		cleanupErr := s.cleanupSingleStartFailure(state, createdInStart || rootfsMissing)
 		state.Status = model.StatusError
 		_ = s.persist(state)
 		return nil, withCleanupError(err, cleanupErr)
 	}
 	if p.Network.NAT {
-		if err := s.createNAT(state.Namespace, ticketID, []string{stateCIDR(state.HostIP, state.Prefix)}); err != nil {
+		if err := bench.Do("nat_setup", s.instanceBenchFields(p, state), func() error {
+			return s.createNAT(state.Namespace, ticketID, []string{stateCIDR(state.HostIP, state.Prefix)})
+		}); err != nil {
 			cleanupErr := s.cleanupSingleStartFailure(state, createdInStart || rootfsMissing)
 			state.Status = model.StatusError
 			_ = s.persist(state)
 			return nil, withCleanupError(err, cleanupErr)
 		}
 	}
-	if err := writeFirecrackerConfig(p, state); err != nil {
+	if err := bench.Do("firecracker_config_generate", s.instanceBenchFields(p, state), func() error {
+		return WriteFirecrackerConfig(p, state)
+	}); err != nil {
 		cleanupErr := s.cleanupSingleStartFailure(state, createdInStart || rootfsMissing)
 		state.Status = model.StatusError
 		_ = s.persist(state)
 		return nil, withCleanupError(err, cleanupErr)
 	}
-	pid, err := s.Runtime.Start(context.Background(), p, state)
-	if err != nil {
+	var pid int
+	if err := bench.Do("runtime_start", s.instanceBenchFields(p, state), func() error {
+		var startErr error
+		pid, startErr = s.Runtime.Start(context.Background(), p, state)
+		return startErr
+	}); err != nil {
 		cleanupErr := s.cleanupSingleStartFailure(state, createdInStart || rootfsMissing)
 		state.Status = model.StatusError
 		_ = s.persist(state)
@@ -569,7 +454,12 @@ func (s Service) Start(problemID, ticketID string) (*model.InstanceState, error)
 	state.PID = pid
 
 	// Verify host-side network health
-	if verifyRes, verifyErr := s.verifyNetwork(context.Background(), state); verifyErr != nil {
+	var verifyRes *model.NetworkVerifyResult
+	if verifyErr := bench.Do("network_verify", s.instanceBenchFields(p, state), func() error {
+		var err error
+		verifyRes, err = s.verifyNetwork(context.Background(), state)
+		return err
+	}); verifyErr != nil {
 		// Stop the VM and clean up the TAP
 		_ = s.Runtime.Stop(context.Background(), state)
 		cleanupErr := s.deleteSingleVMNetwork(state, true)
@@ -580,7 +470,9 @@ func (s Service) Start(problemID, ticketID string) (*model.InstanceState, error)
 		err := fmt.Errorf("network verify failed: %w (diagnostics: %+v)", verifyErr, verifyRes)
 		return nil, withCleanupError(err, cleanupErr)
 	}
-	if err := s.applyPublishedPorts(p, []*model.InstanceState{state}); err != nil {
+	if err := bench.Do("published_ports_setup", s.instanceBenchFields(p, state), func() error {
+		return s.applyPublishedPorts(p, []*model.InstanceState{state})
+	}); err != nil {
 		_ = s.Runtime.Stop(context.Background(), state)
 		cleanupErr := s.deleteSingleVMNetwork(state, true)
 		state.PID = 0
@@ -609,13 +501,17 @@ func (s Service) Stop(problemID, ticketID string) (*model.InstanceState, error) 
 	state.Status = model.StatusStopping
 	_ = s.persist(state)
 
-	if err := s.Runtime.Stop(context.Background(), state); err != nil {
+	if err := bench.Do("runtime_stop", s.instanceBenchFields(nil, state), func() error {
+		return s.Runtime.Stop(context.Background(), state)
+	}); err != nil {
 		state.Status = model.StatusError
 		_ = s.persist(state)
 		return nil, err
 	}
 	_ = os.Remove(state.SocketPath)
-	if err := s.deleteSingleVMNetwork(state, false); err != nil {
+	if err := bench.Do("cleanup_network", s.instanceBenchFields(nil, state), func() error {
+		return s.deleteSingleVMNetwork(state, false)
+	}); err != nil {
 		state.Status = model.StatusError
 		_ = s.persist(state)
 		return nil, err
@@ -728,6 +624,7 @@ func (s Service) Reset(problemID, ticketID string, hard bool) (*model.InstanceSt
 	if err != nil {
 		return nil, err
 	}
+	s.applyRuntimeDerivedFields(p, state)
 
 	state.Status = model.StatusResetting
 	_ = s.persist(state)
@@ -742,23 +639,33 @@ func (s Service) Reset(problemID, ticketID string, hard bool) (*model.InstanceSt
 	state.PID = 0
 
 	if hard {
-		if err := safety.RemoveAllUnder(state.RootFSPath, s.Config.InstancesDir()); err != nil {
+		for _, path := range append([]string{state.RootFSPath}, extraDrivePaths(state)...) {
+			if path == "" {
+				continue
+			}
+			if err := safety.RemoveAllUnder(path, s.Config.InstancesDir()); err != nil {
+				state.Status = model.StatusError
+				_ = s.persist(state)
+				return nil, err
+			}
+		}
+		if err := s.provisionRootFS(context.Background(), p, state); err != nil {
 			state.Status = model.StatusError
 			_ = s.persist(state)
 			return nil, err
 		}
-		if err := fsutil.CopyRootFS(p.Image.RootFSTemplate, state.RootFSPath); err != nil {
+		if err := s.configureRootFSForCurrentRuntime(state); err != nil {
 			state.Status = model.StatusError
 			_ = s.persist(state)
 			return nil, err
 		}
-		if err := s.configureRootFS(state); err != nil {
+		if err := s.ensureIdentityDriveForCurrentRuntime(state); err != nil {
 			state.Status = model.StatusError
 			_ = s.persist(state)
 			return nil, err
 		}
 	}
-	if err := writeFirecrackerConfig(p, state); err != nil {
+	if err := WriteFirecrackerConfig(p, state); err != nil {
 		state.Status = model.StatusError
 		_ = s.persist(state)
 		return nil, err
@@ -804,17 +711,32 @@ func (s Service) Destroy(problemID, ticketID string, keepLogs bool) error {
 	}
 	state, err := s.Load(problemID, ticketID)
 	if err == nil {
-		_ = s.Runtime.Stop(context.Background(), state)
-		if err := s.deleteSingleVMNetwork(state, true); err != nil {
+		if err := bench.Do("runtime_stop", s.instanceBenchFields(nil, state), func() error {
+			return s.Runtime.Stop(context.Background(), state)
+		}); err != nil {
+			state.Status = model.StatusError
+			_ = s.persist(state)
+			return err
+		}
+		if err := bench.Do("cleanup_network", s.instanceBenchFields(nil, state), func() error {
+			return s.deleteSingleVMNetwork(state, true)
+		}); err != nil {
+			state.PID = 0
 			state.Status = model.StatusError
 			_ = s.persist(state)
 			return err
 		}
 		state.PID = 0
+		if err := bench.Do("cleanup_files", s.instanceBenchFields(nil, state), func() error {
+			return s.removeInstanceFiles(state, keepLogs)
+		}); err != nil {
+			state.Status = model.StatusError
+			_ = s.persist(state)
+			return err
+		}
 		state.Status = model.StatusDestroyed
 		state.DestroyedAt = now()
-		_ = s.persist(state)
-		return s.removeInstanceFiles(state, keepLogs)
+		return s.persistInstanceRecord(state)
 	}
 	if !os.IsNotExist(err) {
 		return err
@@ -837,7 +759,9 @@ func (s Service) Destroy(problemID, ticketID string, keepLogs bool) error {
 	}
 	_ = s.deleteNAT(namespace, ticketID)
 	_ = s.deleteNamespace(namespace)
-	return safety.RemoveAllUnder(dir, s.Config.InstancesDir())
+	return bench.Do("cleanup_files", map[string]string{"problem_id": problemID, "ticket_id": ticketID, "dir": dir}, func() error {
+		return safety.RemoveAllUnder(dir, s.Config.InstancesDir())
+	})
 }
 
 func (s Service) DestroyAll(problemID, ticketID string, keepLogs bool) error {
@@ -879,29 +803,47 @@ func (s Service) DestroyAll(problemID, ticketID string, keepLogs bool) error {
 		return cleanupErr
 	}
 
-	destroyedAt := now()
-	for _, state := range states {
-		state.PID = 0
-		state.Status = model.StatusDestroyed
-		state.DestroyedAt = destroyedAt
-		if err := s.persist(state); err != nil {
-			return err
-		}
-		if keepLogs {
-			if err := s.removeInstanceFiles(state, true); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-		}
-	}
-
 	dir, err := s.instanceDir(ticketID)
 	if err != nil {
 		return err
 	}
 	if keepLogs {
-		return s.removeUnknownInstanceFiles(dir, true, "nodes")
+		for _, state := range states {
+			if err := s.removeInstanceFiles(state, true); err != nil && !os.IsNotExist(err) {
+				for _, failedState := range states {
+					failedState.Status = model.StatusError
+					_ = s.persist(failedState)
+				}
+				return err
+			}
+		}
+		if err := s.removeUnknownInstanceFiles(dir, true, "nodes"); err != nil {
+			for _, failedState := range states {
+				failedState.Status = model.StatusError
+				_ = s.persist(failedState)
+			}
+			return err
+		}
+	} else {
+		if err := safety.RemoveAllUnder(dir, s.Config.InstancesDir()); err != nil && !os.IsNotExist(err) {
+			for _, failedState := range states {
+				failedState.Status = model.StatusError
+				_ = s.persist(failedState)
+			}
+			return err
+		}
 	}
-	return safety.RemoveAllUnder(dir, s.Config.InstancesDir())
+
+	destroyedAt := now()
+	for _, state := range states {
+		state.PID = 0
+		state.Status = model.StatusDestroyed
+		state.DestroyedAt = destroyedAt
+		if err := s.persistInstanceRecord(state); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s Service) ReleasePublishedPorts(ticketID string) error {
@@ -968,6 +910,11 @@ func (s Service) statusLoaded(state *model.InstanceState) (*model.InstanceState,
 			_ = s.persist(state)
 			return state, nil
 		}
+		if readyErr := s.checkSnapshotReady(context.Background(), state, 2*time.Second); readyErr != nil {
+			state.Status = model.StatusStarting
+			_ = s.persist(state)
+			return state, nil
+		}
 		if state.Status != model.StatusRunning {
 			state.Status = model.StatusRunning
 		}
@@ -1014,126 +961,6 @@ func (s Service) Score(problemID, ticketID string) (model.ScoreAttempt, error) {
 		return model.ScoreAttempt{}, fmt.Errorf("instance %s is not running", state.InstanceID)
 	}
 	return s.Scorer.Score(p, state)
-}
-
-func (s Service) Load(problemID, ticketID string) (*model.InstanceState, error) {
-	if err := validateIDs(problemID, ticketID); err != nil {
-		return nil, err
-	}
-	dir, err := s.instanceDir(ticketID)
-	if err != nil {
-		return nil, err
-	}
-	statePath := filepath.Join(dir, "state.json")
-	state, err := store.ReadState(statePath)
-	if err == nil {
-		changed := s.fillMissingStateFields(state)
-		if state.ProblemID != problemID {
-			return nil, fmt.Errorf("state problem_id %q does not match requested problem %q", state.ProblemID, problemID)
-		}
-		if state.TicketID != ticketID {
-			return nil, fmt.Errorf("state ticket_id %q does not match requested ticket %q", state.TicketID, ticketID)
-		}
-		if err := s.validateStatePaths(state); err != nil {
-			return nil, err
-		}
-		if changed {
-			_ = s.persist(state)
-		}
-		return state, nil
-	}
-	if !os.IsNotExist(err) {
-		return nil, err
-	}
-	if s.Store == nil {
-		return nil, err
-	}
-	state, dbErr := s.Store.GetInstanceByTicket(ticketID)
-	if dbErr != nil {
-		if store.IsNotFound(dbErr) {
-			return nil, os.ErrNotExist
-		}
-		return nil, dbErr
-	}
-	if s.fillMissingStateFields(state) {
-		if state.ProblemID != problemID {
-			return nil, fmt.Errorf("state problem_id %q does not match requested problem %q", state.ProblemID, problemID)
-		}
-		if state.TicketID != ticketID {
-			return nil, fmt.Errorf("state ticket_id %q does not match requested ticket %q", state.TicketID, ticketID)
-		}
-		if err := s.validateStatePaths(state); err != nil {
-			return nil, err
-		}
-		_ = s.persist(state)
-	} else {
-		if state.ProblemID != problemID {
-			return nil, fmt.Errorf("state problem_id %q does not match requested problem %q", state.ProblemID, problemID)
-		}
-		if state.TicketID != ticketID {
-			return nil, fmt.Errorf("state ticket_id %q does not match requested ticket %q", state.TicketID, ticketID)
-		}
-		if err := s.validateStatePaths(state); err != nil {
-			return nil, err
-		}
-	}
-	return state, nil
-}
-
-func (s Service) LoadNode(problemID, ticketID, nodeName string) (*model.InstanceState, error) {
-	if err := validateIDs(problemID, ticketID); err != nil {
-		return nil, err
-	}
-	if err := safety.ValidateID("node_name", nodeName); err != nil {
-		return nil, err
-	}
-	dir, err := s.nodeDir(ticketID, nodeName)
-	if err != nil {
-		return nil, err
-	}
-	state, err := store.ReadState(filepath.Join(dir, "state.json"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, os.ErrNotExist
-		}
-		return nil, err
-	}
-	changed := s.fillMissingNodeStateFields(state)
-	if state.ProblemID != problemID {
-		return nil, fmt.Errorf("state problem_id %q does not match requested problem %q", state.ProblemID, problemID)
-	}
-	if state.TicketID != ticketID {
-		return nil, fmt.Errorf("state ticket_id %q does not match requested ticket %q", state.TicketID, ticketID)
-	}
-	if state.NodeName != nodeName {
-		return nil, fmt.Errorf("state node_name %q does not match requested node %q", state.NodeName, nodeName)
-	}
-	if err := s.validateStatePaths(state); err != nil {
-		return nil, err
-	}
-	if changed {
-		_ = s.persist(state)
-	}
-	return state, nil
-}
-
-func (s Service) loadTopologyStates(p *model.Problem, ticketID string) ([]*model.InstanceState, error) {
-	states := make([]*model.InstanceState, 0, len(p.Topology.Nodes))
-	for _, node := range p.Topology.Nodes {
-		state, err := s.LoadNode(p.ID, ticketID, node.Name)
-		if err != nil {
-			return nil, err
-		}
-		states = append(states, state)
-	}
-	return states, nil
-}
-
-func (s Service) List() ([]model.InstanceState, error) {
-	if s.Store != nil {
-		return s.Store.ListInstances()
-	}
-	return nil, nil
 }
 
 func (s Service) loadOrCreate(problemID, ticketID string) (*model.InstanceState, error) {
@@ -1244,197 +1071,143 @@ func (s Service) checkTopologyNetworkConflict(p *model.Problem, ticketID string)
 	return nil
 }
 
-func (s Service) fillMissingStateFields(state *model.InstanceState) bool {
-	changed := false
-	if state.Generation == 0 {
-		state.Generation = 1
-		changed = true
-	}
-	if state.TicketID == "" {
-		state.TicketID = state.InstanceID
-		changed = true
-	}
-	if state.InstanceID == "" && state.TicketID != "" {
-		state.InstanceID = InstanceID(state.TicketID, state.Generation)
-		changed = true
-	}
-	if state.TapName == "" && state.InstanceID != "" {
-		state.TapName = GenerateTapName(state.InstanceID)
-		changed = true
-	}
-	dir, err := s.instanceDir(state.TicketID)
-	if err == nil {
-		if state.RootFSPath == "" {
-			state.RootFSPath = filepath.Join(dir, "rootfs.ext4")
-			changed = true
-		}
-		if state.SocketPath == "" {
-			state.SocketPath = filepath.Join(dir, "firecracker.socket")
-			changed = true
-		}
-		if state.ConfigPath == "" {
-			state.ConfigPath = filepath.Join(dir, "firecracker.json")
-			changed = true
-		}
-		if state.StdoutLog == "" {
-			state.StdoutLog = filepath.Join(dir, "stdout.log")
-			changed = true
-		}
-		if state.StderrLog == "" {
-			state.StderrLog = filepath.Join(dir, "stderr.log")
-			changed = true
-		}
-		if state.MetricsFIFO == "" {
-			state.MetricsFIFO = filepath.Join(dir, "metrics.fifo")
-			changed = true
-		}
-	}
-	p, err := s.Problems.Load(state.ProblemID)
-	if err != nil {
-		return changed
-	}
-	if state.KernelPath == "" {
-		state.KernelPath = p.Image.Kernel
-		changed = true
-	}
-	if state.GuestIP == "" {
-		state.GuestIP = p.Network.GuestIP
-		changed = true
-	}
-	if state.HostIP == "" {
-		state.HostIP = p.Network.HostIP
-		changed = true
-	}
-	if state.Prefix == 0 {
-		state.Prefix = p.Network.Prefix
-		changed = true
-	}
-	if state.GuestMAC == "" {
-		state.GuestMAC = GenerateGuestMACForIP(state.GuestIP, state.InstanceID)
-		changed = true
-	}
-	if state.SSHUser == "" {
-		state.SSHUser = p.Network.SSHUser
-		changed = true
-	}
-	if state.SSHPort == 0 {
-		state.SSHPort = p.Network.SSHPort
-		changed = true
-	}
-	if state.SSHPassword == "" {
-		state.SSHPassword = p.Network.SSHPassword
-		changed = true
-	}
-	return changed
-}
-
-func (s Service) fillMissingNodeStateFields(state *model.InstanceState) bool {
-	changed := false
-	if state.Generation == 0 {
-		state.Generation = 1
-		changed = true
-	}
-	if state.NodeName != "" && state.InstanceID == "" {
-		state.InstanceID = InstanceIDForNode(state.TicketID, state.NodeName, state.Generation)
-		changed = true
-	}
-	if state.NodeName != "" {
-		if dir, err := s.nodeDir(state.TicketID, state.NodeName); err == nil {
-			if state.RootFSPath == "" {
-				state.RootFSPath = filepath.Join(dir, "rootfs.ext4")
-				changed = true
-			}
-			if state.SocketPath == "" {
-				state.SocketPath = filepath.Join(dir, "firecracker.socket")
-				changed = true
-			}
-			if state.ConfigPath == "" {
-				state.ConfigPath = filepath.Join(dir, "firecracker.json")
-				changed = true
-			}
-			if state.StdoutLog == "" {
-				state.StdoutLog = filepath.Join(dir, "stdout.log")
-				changed = true
-			}
-			if state.StderrLog == "" {
-				state.StderrLog = filepath.Join(dir, "stderr.log")
-				changed = true
-			}
-			if state.MetricsFIFO == "" {
-				state.MetricsFIFO = filepath.Join(dir, "metrics.fifo")
-				changed = true
-			}
-		}
-	}
-	p, err := s.Problems.Load(state.ProblemID)
-	if err != nil || !p.IsMultiVM() {
-		return changed
-	}
-	for _, node := range p.Topology.Nodes {
-		if node.Name != state.NodeName {
-			continue
-		}
-		if state.KernelPath == "" {
-			state.KernelPath = node.Image.Kernel
-			changed = true
-		}
-		if state.Namespace == "" {
-			state.Namespace = GenerateNamespaceName(state.TicketID)
-			changed = true
-		}
-		if len(state.NICs) == 0 {
-			state.NICs = buildNICStates(p, node, state.TicketID, state.InstanceID)
-			changed = true
-		}
-		primary := primaryNIC(state.NICs)
-		ssh := sshInterface(node)
-		if state.TapName == "" {
-			state.TapName = primary.TapName
-			changed = true
-		}
-		if state.BridgeName == "" {
-			state.BridgeName = primary.BridgeName
-			changed = true
-		}
-		if state.GuestIP == "" {
-			state.GuestIP = primary.GuestIP
-			changed = true
-		}
-		if state.HostIP == "" {
-			state.HostIP = primary.HostIP
-			changed = true
-		}
-		if state.Prefix == 0 {
-			state.Prefix = primary.Prefix
-			changed = true
-		}
-		if state.GuestMAC == "" {
-			state.GuestMAC = primary.GuestMAC
-			changed = true
-		}
-		if state.SSHUser == "" {
-			state.SSHUser = ssh.SSHUser
-			changed = true
-		}
-		if state.SSHPort == 0 {
-			state.SSHPort = ssh.SSHPort
-			changed = true
-		}
-		if state.SSHPassword == "" {
-			state.SSHPassword = ssh.SSHPassword
-			changed = true
-		}
-		break
-	}
-	return changed
-}
-
 func (s Service) applyRuntimeDerivedFields(p *model.Problem, state *model.InstanceState) {
+	if s.Config.RuntimeBackend == runtime.BackendSnapshotRestore {
+		state.DrivePathOnHost = filepath.Base(state.RootFSPath)
+		state.RuntimeDir = filepath.Dir(state.RootFSPath)
+		state.SnapshotID = s.Config.SnapshotID
+		state.SnapshotProfile = s.Config.SnapshotProfile
+		state.SnapshotReadyPoint = s.Config.SnapshotReadyPoint
+		if state.NodeName != "" && s.Config.SnapshotNodes != nil {
+			paths := s.Config.SnapshotNodes[state.NodeName]
+			state.SnapshotRootFS = paths.RootFS
+			state.SnapshotPath = paths.State
+			state.SnapshotMemory = paths.Memory
+			state.SnapshotIdentityDrive = paths.IdentityDrive
+		} else {
+			state.SnapshotRootFS = s.Config.SnapshotRootFS
+			state.SnapshotPath = s.Config.SnapshotState
+			state.SnapshotMemory = s.Config.SnapshotMemory
+			state.SnapshotIdentityDrive = s.Config.SnapshotIdentityDrive
+		}
+		applyIdentityDrive(state)
+	}
 	if p.Network.GuestMAC != "" {
 		state.GuestMAC = p.Network.GuestMAC
 		return
 	}
 	state.GuestMAC = GenerateGuestMACForIP(state.GuestIP, state.InstanceID)
+}
+
+func applyIdentityDrive(state *model.InstanceState) {
+	if state == nil {
+		return
+	}
+	drives := state.ExtraDrives[:0]
+	for _, drive := range state.ExtraDrives {
+		if drive.ID != model.IdentityDriveID {
+			drives = append(drives, drive)
+		}
+	}
+	state.ExtraDrives = drives
+	if state.SnapshotIdentityDrive == "" {
+		return
+	}
+	state.ExtraDrives = append(state.ExtraDrives, model.InstanceDriveState{
+		ID:         model.IdentityDriveID,
+		Path:       filepath.Join(filepath.Dir(state.RootFSPath), model.IdentityDriveName),
+		PathOnHost: model.IdentityDriveName,
+		ReadOnly:   true,
+	})
+}
+
+func (s Service) ensureIdentityDriveForCurrentRuntime(state *model.InstanceState) error {
+	if s.Config.RuntimeBackend != runtime.BackendSnapshotRestore || state == nil {
+		return nil
+	}
+	drive, ok := identityDrive(state)
+	if !ok {
+		return nil
+	}
+	if err := safety.EnsureUnder(drive.Path, s.Config.InstancesDir()); err != nil {
+		return err
+	}
+	return fsutil.CreateIdentityDrive(drive.Path, identityDriveValues(state))
+}
+
+func identityDrive(state *model.InstanceState) (model.InstanceDriveState, bool) {
+	if state == nil {
+		return model.InstanceDriveState{}, false
+	}
+	for _, drive := range state.ExtraDrives {
+		if drive.ID == model.IdentityDriveID {
+			return drive, drive.Path != ""
+		}
+	}
+	return model.InstanceDriveState{}, false
+}
+
+func identityDriveValues(state *model.InstanceState) map[string]string {
+	nodeName := state.NodeName
+	if nodeName == "" {
+		nodeName = "default"
+	}
+	return map[string]string{
+		"HITSC_TICKET_ID":   state.TicketID,
+		"HITSC_PROBLEM_ID":  state.ProblemID,
+		"HITSC_NODE_NAME":   nodeName,
+		"HITSC_INSTANCE_ID": state.InstanceID,
+		"HITSC_GENERATION":  fmt.Sprintf("%d", state.Generation),
+		"HITSC_HOSTNAME":    identityHostname(state),
+		"HITSC_CREATED_AT":  now(),
+	}
+}
+
+func identityHostname(state *model.InstanceState) string {
+	prefix := state.NodeName
+	if prefix == "" {
+		prefix = state.ProblemID
+	}
+	prefix = hostnamePart(prefix)
+	if prefix == "" {
+		prefix = "hitsc"
+	}
+	suffix := hostnamePart(shortID(state.TicketID, 12))
+	if suffix == "" {
+		suffix = "ticket"
+	}
+	name := prefix + "-" + suffix
+	if len(name) > 63 {
+		name = name[:63]
+		name = strings.Trim(name, "-")
+	}
+	return name
+}
+
+func hostnamePart(value string) string {
+	value = strings.ToLower(value)
+	var b strings.Builder
+	lastDash := false
+	for _, r := range value {
+		ok := r >= 'a' && r <= 'z' || r >= '0' && r <= '9'
+		if ok {
+			b.WriteRune(r)
+			lastDash = false
+			continue
+		}
+		if !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func shortID(value string, n int) string {
+	if n <= 0 || len(value) <= n {
+		return value
+	}
+	return value[len(value)-n:]
 }
 
 func (s Service) newState(p *model.Problem, ticketID, dir string) *model.InstanceState {
@@ -1527,506 +1300,6 @@ func (s Service) newNodeState(p *model.Problem, node model.TopologyNodeConfig, t
 	}
 }
 
-func (s Service) applyPublishedPorts(p *model.Problem, states []*model.InstanceState) error {
-	ports, err := s.resolvePublishedPorts(p, states)
-	if err != nil {
-		return err
-	}
-	if len(ports) == 0 {
-		return nil
-	}
-	for i := range ports {
-		ports[i].Status = model.PublishedPortReserved
-	}
-	if err := s.persistPublishedPorts(states, ports); err != nil {
-		return err
-	}
-	namespace := ports[0].Namespace
-	if err := s.createPortForwards(namespace, ports[0].TicketID, ports); err != nil {
-		cleanupErr := s.deactivatePublishedPorts(ports[0].TicketID, namespace, ports, true)
-		return withCleanupError(err, cleanupErr)
-	}
-	for i := range ports {
-		ports[i].Status = model.PublishedPortActive
-	}
-	return s.persistPublishedPorts(states, ports)
-}
-
-func (s Service) resolvePublishedPorts(p *model.Problem, states []*model.InstanceState) ([]model.PublishedPortState, error) {
-	if len(p.Publish.Ports) == 0 {
-		return nil, nil
-	}
-	if len(states) == 0 || states[0] == nil {
-		return nil, fmt.Errorf("published ports require at least one instance state")
-	}
-	ticketID := states[0].TicketID
-	existingByName := map[string]model.PublishedPortState{}
-	allocated := map[string]string{}
-	if s.Store != nil {
-		existing, err := s.Store.ListPublishedPortsByTicket(ticketID, false)
-		if err != nil {
-			return nil, err
-		}
-		for _, port := range existing {
-			existingByName[port.Name] = port
-		}
-		all, err := s.Store.ListAllocatedPublishedPorts()
-		if err != nil {
-			return nil, err
-		}
-		for _, port := range all {
-			allocated[publishedPortAllocationKey(port.BindAddr, port.Protocol, port.PublishedPort)] = port.ID
-		}
-	}
-
-	now := now()
-	ports := make([]model.PublishedPortState, 0, len(p.Publish.Ports))
-	for _, spec := range p.Publish.Ports {
-		bindAddr, err := bindAddrForProfile(spec.Bind)
-		if err != nil {
-			return nil, fmt.Errorf("publish port %s: %w", spec.Name, err)
-		}
-		existing := existingByName[spec.Name]
-		portID := existing.ID
-		if portID == "" {
-			portID = publishedPortID(ticketID, spec.Name)
-		}
-		publishedPort, err := s.allocatePublishedPort(spec, bindAddr, portID, existing, allocated)
-		if err != nil {
-			return nil, fmt.Errorf("publish port %s: %w", spec.Name, err)
-		}
-		state, targetIP, hostIP, err := resolvePublishTarget(p, states, spec)
-		if err != nil {
-			return nil, fmt.Errorf("publish port %s: %w", spec.Name, err)
-		}
-		createdAt := existing.CreatedAt
-		if createdAt == "" {
-			createdAt = now
-		}
-		ports = append(ports, model.PublishedPortState{
-			ID:            portID,
-			TicketID:      ticketID,
-			InstanceID:    state.InstanceID,
-			NodeName:      state.NodeName,
-			Name:          spec.Name,
-			Protocol:      spec.Protocol,
-			BindAddr:      bindAddr,
-			PublishedPort: publishedPort,
-			TargetIP:      targetIP,
-			TargetPort:    spec.GuestPort,
-			HostIP:        hostIP,
-			Namespace:     state.Namespace,
-			Status:        model.PublishedPortReserved,
-			CreatedAt:     createdAt,
-		})
-		allocated[publishedPortAllocationKey(bindAddr, spec.Protocol, publishedPort)] = portID
-	}
-	return ports, nil
-}
-
-func (s Service) allocatePublishedPort(spec model.PublishPortConfig, bindAddr, portID string, existing model.PublishedPortState, allocated map[string]string) (int, error) {
-	if existing.ID != "" {
-		key := publishedPortAllocationKey(existing.BindAddr, existing.Protocol, existing.PublishedPort)
-		if owner := allocated[key]; owner == existing.ID {
-			delete(allocated, key)
-		}
-	}
-	if fixed, ok, err := spec.PublishedPort.Port(); err != nil {
-		return 0, err
-	} else if ok {
-		if fixed < publishedPortRangeStart || fixed > publishedPortRangeEnd {
-			return 0, fmt.Errorf("published_port must be in %d-%d for MVP", publishedPortRangeStart, publishedPortRangeEnd)
-		}
-		key := publishedPortAllocationKey(bindAddr, spec.Protocol, fixed)
-		if owner := allocated[key]; owner != "" && owner != portID {
-			return 0, fmt.Errorf("%s/%d is already allocated", spec.Protocol, fixed)
-		}
-		return fixed, nil
-	}
-	if existing.ID != "" && existing.PublishedPort >= publishedPortRangeStart && existing.PublishedPort <= publishedPortRangeEnd {
-		key := publishedPortAllocationKey(bindAddr, spec.Protocol, existing.PublishedPort)
-		if owner := allocated[key]; owner == "" || owner == existing.ID {
-			return existing.PublishedPort, nil
-		}
-	}
-	for port := publishedPortRangeStart; port <= publishedPortRangeEnd; port++ {
-		key := publishedPortAllocationKey(bindAddr, spec.Protocol, port)
-		if allocated[key] == "" {
-			return port, nil
-		}
-	}
-	return 0, fmt.Errorf("no free published port in %d-%d", publishedPortRangeStart, publishedPortRangeEnd)
-}
-
-func (s Service) persistPublishedPorts(states []*model.InstanceState, ports []model.PublishedPortState) error {
-	assignPublishedPorts(states, ports)
-	for _, state := range states {
-		if state == nil {
-			continue
-		}
-		if err := s.persist(state); err != nil {
-			return err
-		}
-	}
-	if s.Store == nil {
-		return nil
-	}
-	for _, port := range ports {
-		if err := s.Store.UpsertPublishedPort(port); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s Service) deactivatePublishedPorts(ticketID, namespace string, statePorts []model.PublishedPortState, release bool) error {
-	ports := uniquePublishedPorts(statePorts)
-	if s.Store != nil {
-		stored, err := s.Store.ListPublishedPortsByTicket(ticketID, false)
-		if err != nil {
-			return err
-		}
-		ports = uniquePublishedPorts(append(ports, stored...))
-	}
-	if len(ports) == 0 {
-		if release {
-			return s.updatePublishedPortStateFiles(ticketID, model.PublishedPortReleased, now())
-		}
-		return nil
-	}
-	if namespace == "" {
-		namespace = ports[0].Namespace
-	}
-	if err := s.deletePortForwards(namespace, ticketID, ports); err != nil {
-		return err
-	}
-	status := model.PublishedPortReserved
-	releasedAt := ""
-	if release {
-		status = model.PublishedPortReleased
-		releasedAt = now()
-	}
-	if s.Store != nil {
-		var err error
-		if release {
-			err = s.Store.ReleasePublishedPortsByTicket(ticketID, releasedAt)
-		} else {
-			err = s.Store.SetPublishedPortsStatusByTicket(ticketID, status)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return s.updatePublishedPortStateFiles(ticketID, status, releasedAt)
-}
-
-func assignPublishedPorts(states []*model.InstanceState, ports []model.PublishedPortState) {
-	for _, state := range states {
-		if state == nil {
-			continue
-		}
-		state.PublishedPorts = state.PublishedPorts[:0]
-		for _, port := range ports {
-			if port.InstanceID == state.InstanceID {
-				state.PublishedPorts = append(state.PublishedPorts, port)
-			}
-		}
-	}
-}
-
-func (s Service) updatePublishedPortStateFiles(ticketID string, status model.PublishedPortStatus, releasedAt string) error {
-	dir, err := s.instanceDir(ticketID)
-	if err != nil {
-		return err
-	}
-	paths := []string{filepath.Join(dir, "state.json")}
-	nodesDir := filepath.Join(dir, "nodes")
-	entries, err := os.ReadDir(nodesDir)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		paths = append(paths, filepath.Join(nodesDir, entry.Name(), "state.json"))
-	}
-	for _, path := range paths {
-		state, err := store.ReadState(path)
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if state.TicketID != ticketID {
-			return fmt.Errorf("state ticket_id %q does not match requested ticket %q", state.TicketID, ticketID)
-		}
-		if len(state.PublishedPorts) == 0 {
-			continue
-		}
-		state.PublishedPorts = markPublishedPorts(state.PublishedPorts, status, releasedAt)
-		if err := store.WriteState(path, state); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func resolvePublishTarget(p *model.Problem, states []*model.InstanceState, spec model.PublishPortConfig) (*model.InstanceState, string, string, error) {
-	if !p.IsMultiVM() {
-		if len(states) != 1 || states[0] == nil {
-			return nil, "", "", fmt.Errorf("single VM publish requires exactly one instance")
-		}
-		return states[0], states[0].GuestIP, states[0].HostIP, nil
-	}
-	state := findStateForNode(states, spec.Node)
-	if state == nil {
-		return nil, "", "", fmt.Errorf("target node %q is not started", spec.Node)
-	}
-	nic, ok := findNIC(state.NICs, spec.Interface)
-	if !ok {
-		return nil, "", "", fmt.Errorf("target interface %q is not present on node %s", spec.Interface, spec.Node)
-	}
-	return state, nic.GuestIP, nic.HostIP, nil
-}
-
-func findStateForNode(states []*model.InstanceState, nodeName string) *model.InstanceState {
-	for _, state := range states {
-		if state != nil && state.NodeName == nodeName {
-			return state
-		}
-	}
-	return nil
-}
-
-func findNIC(nics []model.InstanceNICState, name string) (model.InstanceNICState, bool) {
-	for _, nic := range nics {
-		if nic.Name == name {
-			return nic, true
-		}
-	}
-	return model.InstanceNICState{}, false
-}
-
-func bindAddrForProfile(bind string) (string, error) {
-	switch bind {
-	case "", "localhost", "127.0.0.1":
-		return defaultPublishBindAddr, nil
-	default:
-		return "", fmt.Errorf("bind=%s is not supported in MVP; use bind=localhost", bind)
-	}
-}
-
-func publishedPortID(ticketID, name string) string {
-	sum := sha1.Sum([]byte(ticketID + "-publish-" + name))
-	return "pub" + hex.EncodeToString(sum[:])[:12]
-}
-
-func publishedPortAllocationKey(bindAddr, protocol string, port int) string {
-	return fmt.Sprintf("%s/%s/%d", bindAddr, protocol, port)
-}
-
-func uniquePublishedPorts(ports []model.PublishedPortState) []model.PublishedPortState {
-	out := make([]model.PublishedPortState, 0, len(ports))
-	seen := map[string]bool{}
-	for _, port := range ports {
-		if port.ID == "" {
-			continue
-		}
-		if seen[port.ID] {
-			continue
-		}
-		seen[port.ID] = true
-		out = append(out, port)
-	}
-	return out
-}
-
-func markPublishedPorts(ports []model.PublishedPortState, status model.PublishedPortStatus, releasedAt string) []model.PublishedPortState {
-	if len(ports) == 0 {
-		return nil
-	}
-	out := append([]model.PublishedPortState(nil), ports...)
-	for i := range out {
-		out[i].Status = status
-		out[i].ReleasedAt = releasedAt
-	}
-	return out
-}
-
-func (s Service) persist(state *model.InstanceState) error {
-	if err := s.validateStatePaths(state); err != nil {
-		return err
-	}
-	dir, err := s.stateDir(state)
-	if err != nil {
-		return err
-	}
-	if err := store.WriteState(filepath.Join(dir, "state.json"), state); err != nil {
-		return err
-	}
-	if s.Store != nil {
-		return s.Store.UpsertInstance(state)
-	}
-	return nil
-}
-
-func (s Service) ensureRootFS(p *model.Problem, state *model.InstanceState) error {
-	if state.RootFSPath == "" {
-		return fmt.Errorf("rootfs path is empty")
-	}
-	if st, err := os.Stat(state.RootFSPath); err == nil {
-		if !st.Mode().IsRegular() {
-			return fmt.Errorf("rootfs path is not a regular file: %s", state.RootFSPath)
-		}
-		return nil
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(state.RootFSPath), 0755); err != nil {
-		return err
-	}
-	if err := fsutil.CopyRootFS(p.Image.RootFSTemplate, state.RootFSPath); err != nil {
-		return err
-	}
-	if err := s.configureRootFS(state); err != nil {
-		_ = safety.RemoveAllUnder(state.RootFSPath, s.Config.InstancesDir())
-		return err
-	}
-	return nil
-}
-
-func (s Service) configureRootFS(state *model.InstanceState) error {
-	if err := fsutil.ConfigureRootSSHPassword(state.RootFSPath, state.SSHPassword); err != nil {
-		return err
-	}
-	if len(state.NICs) > 0 {
-		configs := make([]fsutil.StaticNetworkConfig, 0, len(state.NICs))
-		for _, nic := range state.NICs {
-			configs = append(configs, fsutil.StaticNetworkConfig{
-				Name:     nic.Name,
-				GuestIP:  nic.GuestIP,
-				HostIP:   nic.HostIP,
-				Prefix:   nic.Prefix,
-				GuestMAC: nic.GuestMAC,
-				Gateway:  nic.Gateway,
-			})
-		}
-		return fsutil.ConfigureStaticNetworks(state.RootFSPath, configs)
-	}
-	return fsutil.ConfigureStaticNetwork(state.RootFSPath, fsutil.StaticNetworkConfig{
-		Name:     "eth0",
-		GuestIP:  state.GuestIP,
-		HostIP:   state.HostIP,
-		Prefix:   state.Prefix,
-		GuestMAC: state.GuestMAC,
-		Gateway:  state.HostIP,
-	})
-}
-
-func (s Service) removeInstanceFiles(state *model.InstanceState, keepLogs bool) error {
-	dir := filepath.Dir(state.RootFSPath)
-	if keepLogs {
-		for _, path := range []string{
-			state.RootFSPath,
-			state.SocketPath,
-			state.ConfigPath,
-			state.MetricsFIFO,
-			filepath.Join(dir, "state.json"),
-		} {
-			if path == "" {
-				continue
-			}
-			if err := safety.RemoveAllUnder(path, s.Config.InstancesDir()); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-		}
-		return nil
-	}
-	return safety.RemoveAllUnder(dir, s.Config.InstancesDir())
-}
-
-func (s Service) removeUnknownInstanceFiles(dir string, keepLogs bool, keepNames ...string) error {
-	if !keepLogs {
-		return safety.RemoveAllUnder(dir, s.Config.InstancesDir())
-	}
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		switch entry.Name() {
-		case "stdout.log", "stderr.log":
-			continue
-		}
-		keepEntry := false
-		for _, keepName := range keepNames {
-			if entry.Name() == keepName {
-				keepEntry = true
-				break
-			}
-		}
-		if keepEntry {
-			continue
-		}
-		if err := safety.RemoveAllUnder(filepath.Join(dir, entry.Name()), s.Config.InstancesDir()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s Service) cleanupStartFailure(state *model.InstanceState, removeRootFS bool) error {
-	if state == nil {
-		return nil
-	}
-	var firstErr error
-	for _, tapName := range stateTapNames(state) {
-		if tapName == "" {
-			continue
-		}
-		if state.Namespace != "" {
-			rememberError(&firstErr, s.deleteTAPInNamespace(state.Namespace, tapName))
-		} else {
-			rememberError(&firstErr, s.deleteTAP(tapName))
-		}
-	}
-	if err := os.Remove(state.SocketPath); err != nil && !os.IsNotExist(err) {
-		rememberError(&firstErr, err)
-	}
-	if !removeRootFS {
-		return firstErr
-	}
-	for _, path := range []string{
-		state.RootFSPath,
-		state.ConfigPath,
-		state.MetricsFIFO,
-	} {
-		if path == "" {
-			continue
-		}
-		rememberError(&firstErr, safety.RemoveAllUnder(path, s.Config.InstancesDir()))
-	}
-	return firstErr
-}
-
-func (s Service) cleanupSingleStartFailure(state *model.InstanceState, removeRootFS bool) error {
-	var firstErr error
-	if state != nil && state.NodeName == "" && state.Namespace != "" {
-		rememberError(&firstErr, s.deactivatePublishedPorts(state.TicketID, state.Namespace, state.PublishedPorts, true))
-		rememberError(&firstErr, s.deleteNAT(state.Namespace, state.TicketID))
-	}
-	rememberError(&firstErr, s.cleanupStartFailure(state, removeRootFS))
-	if state != nil && state.NodeName == "" && state.Namespace != "" {
-		rememberError(&firstErr, s.deleteNamespace(state.Namespace))
-	}
-	return firstErr
-}
-
 func (s Service) deleteSingleVMNetwork(state *model.InstanceState, releasePublishedPorts bool) error {
 	if state == nil {
 		return nil
@@ -2055,443 +1328,13 @@ func (s Service) deleteSingleVMNetwork(state *model.InstanceState, releasePublis
 	return s.deleteTAP(state.TapName)
 }
 
-func (s Service) instanceDir(ticketID string) (string, error) {
-	return safety.SafeJoin(s.Config.InstancesDir(), ticketID)
-}
-
-func (s Service) nodeDir(ticketID, nodeName string) (string, error) {
-	if err := safety.ValidateID("node_name", nodeName); err != nil {
-		return "", err
+func fileSizeOrZero(path string) int64 {
+	if path == "" {
+		return 0
 	}
-	return safety.SafeJoin(s.Config.InstancesDir(), ticketID, "nodes", nodeName)
-}
-
-func (s Service) stateDir(state *model.InstanceState) (string, error) {
-	if state.NodeName != "" {
-		return s.nodeDir(state.TicketID, state.NodeName)
-	}
-	return s.instanceDir(state.TicketID)
-}
-
-func (s Service) validateStatePaths(state *model.InstanceState) error {
-	if state == nil {
-		return fmt.Errorf("instance state is nil")
-	}
-	if err := validateIDs(state.ProblemID, state.TicketID); err != nil {
-		return err
-	}
-	if err := safety.ValidateID("instance_id", state.InstanceID); err != nil {
-		return err
-	}
-	expectedInstanceID := InstanceID(state.TicketID, state.Generation)
-	if state.Namespace != "" && state.Namespace != GenerateNamespaceName(state.TicketID) {
-		return fmt.Errorf("namespace %q must match generated namespace %q", state.Namespace, GenerateNamespaceName(state.TicketID))
-	}
-	if state.NodeName != "" {
-		if err := safety.ValidateID("node_name", state.NodeName); err != nil {
-			return err
-		}
-		expectedInstanceID = InstanceIDForNode(state.TicketID, state.NodeName, state.Generation)
-		if state.BridgeName == "" {
-			return fmt.Errorf("bridge_name is required for topology node instances")
-		}
-	}
-	if state.InstanceID != expectedInstanceID {
-		return fmt.Errorf("instance_id %q must match ticket generation id %q", state.InstanceID, expectedInstanceID)
-	}
-	if state.NodeName != "" && len(state.NICs) > 0 {
-		primary := primaryNIC(state.NICs)
-		if state.TapName != primary.TapName {
-			return fmt.Errorf("tap_name %q must match primary nic tap name %q", state.TapName, primary.TapName)
-		}
-		if state.BridgeName != primary.BridgeName {
-			return fmt.Errorf("bridge_name %q must match primary nic bridge name %q", state.BridgeName, primary.BridgeName)
-		}
-		for _, nic := range state.NICs {
-			if !validStateInterfaceName(nic.Name) {
-				return fmt.Errorf("nic name %q is invalid", nic.Name)
-			}
-			if expected := GenerateTapName(state.InstanceID + "-" + nic.Name); nic.TapName != expected {
-				return fmt.Errorf("nic %s tap_name %q must match generated tap name %q", nic.Name, nic.TapName, expected)
-			}
-			if err := safety.EnsureUnder(state.ConfigPath, s.Config.InstancesDir()); err != nil {
-				return err
-			}
-		}
-	} else if expected := GenerateTapName(state.InstanceID); state.TapName != expected {
-		return fmt.Errorf("tap_name %q must match generated tap name %q", state.TapName, expected)
-	}
-	if guestIP, err := netip.ParseAddr(state.GuestIP); err != nil || !guestIP.Is4() {
-		return fmt.Errorf("guest_ip %q must be a valid IPv4 address", state.GuestIP)
-	}
-	if hostIP, err := netip.ParseAddr(state.HostIP); err != nil || !hostIP.Is4() {
-		return fmt.Errorf("host_ip %q must be a valid IPv4 address", state.HostIP)
-	}
-	if state.Prefix < 1 || state.Prefix > 32 {
-		return fmt.Errorf("prefix must be between 1 and 32")
-	}
-	dir, err := s.stateDir(state)
+	info, err := os.Stat(path)
 	if err != nil {
-		return err
+		return 0
 	}
-	expected := map[string]string{
-		"rootfs_path":  filepath.Join(dir, "rootfs.ext4"),
-		"socket_path":  filepath.Join(dir, "firecracker.socket"),
-		"config_path":  filepath.Join(dir, "firecracker.json"),
-		"stdout_log":   filepath.Join(dir, "stdout.log"),
-		"stderr_log":   filepath.Join(dir, "stderr.log"),
-		"metrics_fifo": filepath.Join(dir, "metrics.fifo"),
-	}
-	actual := map[string]string{
-		"rootfs_path":  state.RootFSPath,
-		"socket_path":  state.SocketPath,
-		"config_path":  state.ConfigPath,
-		"stdout_log":   state.StdoutLog,
-		"stderr_log":   state.StderrLog,
-		"metrics_fifo": state.MetricsFIFO,
-	}
-	for name, want := range expected {
-		got := actual[name]
-		if got == "" {
-			return fmt.Errorf("%s is empty", name)
-		}
-		if filepath.Clean(got) != filepath.Clean(want) {
-			return fmt.Errorf("%s %q must match instance layout path %q", name, got, want)
-		}
-		if err := safety.EnsureUnder(got, s.Config.InstancesDir()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func rootFSMissing(state *model.InstanceState) (bool, error) {
-	if state.RootFSPath == "" {
-		return false, fmt.Errorf("rootfs path is empty")
-	}
-	info, err := os.Stat(state.RootFSPath)
-	if err == nil {
-		if !info.Mode().IsRegular() {
-			return false, fmt.Errorf("rootfs path is not a regular file: %s", state.RootFSPath)
-		}
-		return false, nil
-	}
-	if os.IsNotExist(err) {
-		return true, nil
-	}
-	return false, err
-}
-
-func validateIDs(problemID, ticketID string) error {
-	if err := safety.ValidateID("problem_id", problemID); err != nil {
-		return err
-	}
-	return safety.ValidateID("ticket_id", ticketID)
-}
-
-func InstanceID(ticketID string, generation int) string {
-	if generation <= 0 {
-		generation = 1
-	}
-	return fmt.Sprintf("%s-g%d", ticketID, generation)
-}
-
-func InstanceIDForNode(ticketID, nodeName string, generation int) string {
-	if generation <= 0 {
-		generation = 1
-	}
-	return fmt.Sprintf("%s-%s-g%d", ticketID, nodeName, generation)
-}
-
-func GenerateBridgeName(ticketID string) string {
-	sum := sha1.Sum([]byte(ticketID))
-	return "br" + hex.EncodeToString(sum[:])[:10]
-}
-
-func GenerateBridgeNameForNetwork(ticketID, networkName string) string {
-	sum := sha1.Sum([]byte(ticketID + "-" + networkName))
-	return "br" + hex.EncodeToString(sum[:])[:10]
-}
-
-func GenerateNamespaceName(ticketID string) string {
-	sum := sha1.Sum([]byte(ticketID))
-	return "hn" + hex.EncodeToString(sum[:])[:10]
-}
-
-func GenerateTapName(instanceID string) string {
-	sum := sha1.Sum([]byte(instanceID))
-	return "tap" + hex.EncodeToString(sum[:])[:10]
-}
-
-func GenerateGuestMAC(instanceID string) string {
-	sum := sha1.Sum([]byte(instanceID))
-	return fmt.Sprintf("AA:FC:%02X:%02X:%02X:%02X", sum[0], sum[1], sum[2], sum[3])
-}
-
-func GenerateGuestMACForIP(guestIP, instanceID string) string {
-	addr, err := netip.ParseAddr(guestIP)
-	if err != nil || !addr.Is4() {
-		return GenerateGuestMAC(instanceID)
-	}
-	octets := addr.As4()
-	return fmt.Sprintf("06:00:%02X:%02X:%02X:%02X", octets[0], octets[1], octets[2], octets[3])
-}
-
-func writeFirecrackerConfig(p *model.Problem, state *model.InstanceState) error {
-	networkInterfaces := []firecracker.NetworkInterface{{
-		IfaceID:     "eth0",
-		GuestMAC:    state.GuestMAC,
-		HostDevName: state.TapName,
-	}}
-	if len(state.NICs) > 0 {
-		networkInterfaces = make([]firecracker.NetworkInterface, 0, len(state.NICs))
-		for _, nic := range state.NICs {
-			networkInterfaces = append(networkInterfaces, firecracker.NetworkInterface{
-				IfaceID:     nic.Name,
-				GuestMAC:    nic.GuestMAC,
-				HostDevName: nic.TapName,
-			})
-		}
-	}
-	cfg := firecracker.ConfigFile{
-		BootSource: firecracker.BootSource{
-			KernelImagePath: state.KernelPath,
-			BootArgs:        p.Runtime.KernelArgs,
-		},
-		Drives: []firecracker.Drive{{
-			DriveID:      "rootfs",
-			PathOnHost:   state.RootFSPath,
-			IsRootDevice: true,
-			IsReadOnly:   false,
-		}},
-		MachineConfig: firecracker.MachineConfig{
-			VCPUCount:  problemRuntimeVCPU(p),
-			MemSizeMiB: p.Runtime.MemoryMiB,
-			SMT:        false,
-		},
-		NetworkInterfaces: networkInterfaces,
-	}
-	b, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	dir := filepath.Dir(state.ConfigPath)
-	tmp, err := os.CreateTemp(dir, ".firecracker-*.json")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, state.ConfigPath)
-}
-
-func problemRuntimeVCPU(p *model.Problem) int {
-	if p.Runtime.VCPU == 0 {
-		return 1
-	}
-	return p.Runtime.VCPU
-}
-
-type multiCleanupTarget struct {
-	state        *model.InstanceState
-	removeRootFS bool
-}
-
-func (s Service) cleanupMultiStartFailure(targets []multiCleanupTarget, ticketID, namespace string, bridgeNames []string) error {
-	var firstErr error
-	rememberError(&firstErr, s.deactivatePublishedPorts(ticketID, namespace, nil, true))
-	seen := map[string]bool{}
-	for i := len(targets) - 1; i >= 0; i-- {
-		target := targets[i]
-		if target.state == nil || seen[target.state.InstanceID] {
-			continue
-		}
-		seen[target.state.InstanceID] = true
-		rememberError(&firstErr, s.Runtime.Stop(context.Background(), target.state))
-		target.state.PID = 0
-		if target.state.Status != model.StatusNetworkFailed {
-			target.state.Status = model.StatusError
-		}
-		rememberError(&firstErr, s.persist(target.state))
-		rememberError(&firstErr, s.cleanupStartFailure(target.state, target.removeRootFS))
-	}
-	rememberError(&firstErr, s.deleteNAT(namespace, ticketID))
-	for _, bridgeName := range bridgeNames {
-		rememberError(&firstErr, s.deleteBridgeInNamespace(namespace, bridgeName))
-	}
-	rememberError(&firstErr, s.deleteNamespace(namespace))
-	return firstErr
-}
-
-func problemForNode(p *model.Problem, node model.TopologyNodeConfig) *model.Problem {
-	nodeProblem := *p
-	nodeProblem.Image = node.Image
-	nodeProblem.Runtime = node.Runtime
-	iface := sshInterface(node)
-	network := topologyNetworkByName(p, iface.Network)
-	prefix, _ := prefixBits(network.CIDR)
-	nodeProblem.Network = model.NetworkConfig{
-		Mode:        "bridge",
-		GuestIP:     iface.GuestIP,
-		HostIP:      network.HostIP,
-		Prefix:      prefix,
-		SSHUser:     iface.SSHUser,
-		SSHPort:     iface.SSHPort,
-		SSHPassword: iface.SSHPassword,
-		GuestMAC:    iface.GuestMAC,
-	}
-	nodeProblem.Topology = model.TopologyConfig{}
-	return &nodeProblem
-}
-
-func primaryInstance(states []model.InstanceState) model.InstanceState {
-	for _, state := range states {
-		if state.NodeName == "server" {
-			return state
-		}
-	}
-	if len(states) == 0 {
-		return model.InstanceState{}
-	}
-	return states[0]
-}
-
-func buildNICStates(p *model.Problem, node model.TopologyNodeConfig, ticketID, instanceID string) []model.InstanceNICState {
-	nics := make([]model.InstanceNICState, 0, len(node.Interfaces))
-	for _, iface := range node.Interfaces {
-		networkCfg := topologyNetworkByName(p, iface.Network)
-		prefix, _ := prefixBits(networkCfg.CIDR)
-		bridgeName := networkCfg.BridgeName
-		if bridgeName == "" {
-			bridgeName = GenerateBridgeNameForNetwork(ticketID, networkCfg.Name)
-		}
-		guestMAC := iface.GuestMAC
-		if guestMAC == "" {
-			guestMAC = GenerateGuestMACForIP(iface.GuestIP, instanceID+"-"+iface.Name)
-		}
-		nics = append(nics, model.InstanceNICState{
-			Name:       iface.Name,
-			Network:    iface.Network,
-			BridgeName: bridgeName,
-			TapName:    GenerateTapName(instanceID + "-" + iface.Name),
-			GuestMAC:   guestMAC,
-			GuestIP:    iface.GuestIP,
-			HostIP:     networkCfg.HostIP,
-			CIDR:       networkCfg.CIDR,
-			Prefix:     prefix,
-			Gateway:    iface.Gateway,
-			Management: iface.Management,
-		})
-	}
-	return nics
-}
-
-func primaryNIC(nics []model.InstanceNICState) model.InstanceNICState {
-	for _, nic := range nics {
-		if nic.Management {
-			return nic
-		}
-	}
-	if len(nics) == 0 {
-		return model.InstanceNICState{}
-	}
-	return nics[0]
-}
-
-func sshInterface(node model.TopologyNodeConfig) model.TopologyInterfaceConfig {
-	for _, iface := range node.Interfaces {
-		if iface.Management {
-			return iface
-		}
-	}
-	if len(node.Interfaces) == 0 {
-		return model.TopologyInterfaceConfig{}
-	}
-	return node.Interfaces[0]
-}
-
-func topologyNetworkByName(p *model.Problem, name string) model.TopologyNetworkConfig {
-	for _, network := range p.Topology.Networks {
-		if network.Name == name {
-			return network
-		}
-	}
-	return model.TopologyNetworkConfig{}
-}
-
-func topologyBridgeNames(p *model.Problem, ticketID string) []string {
-	var out []string
-	for _, network := range p.Topology.Networks {
-		if network.BridgeName != "" {
-			out = append(out, network.BridgeName)
-		} else {
-			out = append(out, GenerateBridgeNameForNetwork(ticketID, network.Name))
-		}
-	}
-	return out
-}
-
-func topologyNATCIDRs(p *model.Problem) []string {
-	var out []string
-	for _, network := range p.Topology.Networks {
-		if network.NAT {
-			out = append(out, network.CIDR)
-		}
-	}
-	return out
-}
-
-func stateCIDR(hostIP string, prefix int) string {
-	addr, err := netip.ParseAddr(hostIP)
-	if err != nil {
-		return ""
-	}
-	return netip.PrefixFrom(addr, prefix).Masked().String()
-}
-
-func stateTapNames(state *model.InstanceState) []string {
-	if len(state.NICs) == 0 {
-		return []string{state.TapName}
-	}
-	out := make([]string, 0, len(state.NICs))
-	for _, nic := range state.NICs {
-		out = append(out, nic.TapName)
-	}
-	return out
-}
-
-func prefixBits(cidr string) (int, error) {
-	prefix, err := netip.ParsePrefix(cidr)
-	if err != nil {
-		return 0, err
-	}
-	return prefix.Bits(), nil
-}
-
-func validStateInterfaceName(name string) bool {
-	if len(name) == 0 || len(name) > 15 || !strings.HasPrefix(name, "eth") {
-		return false
-	}
-	suffix := strings.TrimPrefix(name, "eth")
-	if suffix == "" {
-		return false
-	}
-	for _, r := range suffix {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func now() string {
-	return time.Now().Format(time.RFC3339)
+	return info.Size()
 }

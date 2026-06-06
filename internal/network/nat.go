@@ -40,7 +40,8 @@ func (m NATManager) Create(namespace, ticketID string, guestCIDRs []string) erro
 	if err := ensureIPTablesRule(m.Timeout, "", []string{"-t", "nat", "POSTROUTING", "-s", uplinkCIDR, "!", "-o", rootDev, "-j", "MASQUERADE"}); err != nil {
 		return err
 	}
-	if err := ensureIPTablesRule(m.Timeout, "", []string{"FORWARD", "-i", rootDev, "-j", "ACCEPT"}); err != nil {
+	_ = deleteIPTablesRuleIfExists(m.Timeout, "", []string{"FORWARD", "-i", rootDev, "-j", "ACCEPT"})
+	if err := ensureIPTablesRule(m.Timeout, "", []string{"FORWARD", "-i", rootDev, "!", "-d", TicketUplinkCIDR, "-j", "ACCEPT"}); err != nil {
 		return err
 	}
 	if err := ensureIPTablesRule(m.Timeout, "", []string{"FORWARD", "-o", rootDev, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"}); err != nil {
@@ -59,6 +60,7 @@ func (m NATManager) Delete(namespace, ticketID string) error {
 	_, _, uplinkCIDR := NATUplink(ticketID)
 
 	_ = deleteIPTablesRule(m.Timeout, "", []string{"-t", "nat", "POSTROUTING", "-s", uplinkCIDR, "!", "-o", rootDev, "-j", "MASQUERADE"})
+	_ = deleteIPTablesRule(m.Timeout, "", []string{"FORWARD", "-i", rootDev, "!", "-d", TicketUplinkCIDR, "-j", "ACCEPT"})
 	_ = deleteIPTablesRule(m.Timeout, "", []string{"FORWARD", "-i", rootDev, "-j", "ACCEPT"})
 	_ = deleteIPTablesRule(m.Timeout, "", []string{"FORWARD", "-o", rootDev, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"})
 	if linkExists(m.Timeout, "", rootDev) {
@@ -68,6 +70,8 @@ func (m NATManager) Delete(namespace, ticketID string) error {
 	}
 	return nil
 }
+
+const TicketUplinkCIDR = "100.64.0.0/10"
 
 func NATUplink(ticketID string) (rootIP, namespaceIP, cidr string) {
 	sum := sha1.Sum([]byte(ticketID))

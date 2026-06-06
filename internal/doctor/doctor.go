@@ -192,6 +192,7 @@ func (r *runner) addCommandChecks() {
 		"ssh",
 		"curl",
 		"debugfs",
+		"mkfs.ext4",
 		"openssl",
 		"bash",
 		"cp",
@@ -394,11 +395,25 @@ func (r *runner) addProblemChecks(problemID string) {
 	r.addExecutableFileCheck("problem.scoring_command", scoringCommand, "scoring.command")
 	r.addScoringTimeoutCheck(p.Scoring.TimeoutSeconds)
 
-	buildScript := filepath.Join(p.ProblemDir, "scripts", "build.sh")
-	if _, err := os.Stat(buildScript); os.IsNotExist(err) {
-		r.add(StatusWarn, "problem", "problem.build_script", buildScript, "build.sh is missing; problem build will only verify rootfs_template")
+	if p.BuildBackend() == model.BuildBackendAnsibleRootFS {
+		r.add(StatusOK, "problem", "problem.build_backend", p.BuildBackend(), "ansible-rootfs build backend is configured")
+		if path, err := executablePath("ansible-playbook"); err != nil {
+			r.add(StatusFail, "command", "command.ansible-playbook", "ansible-playbook", "ansible-rootfs problem build requires ansible-playbook", err.Error())
+		} else {
+			r.add(StatusOK, "command", "command.ansible-playbook", path, "ansible-playbook is available for ansible-rootfs problem build")
+		}
+		for _, node := range p.EffectiveTopology().Nodes {
+			cfg := p.EffectiveBuildNode(node.Name)
+			r.addRegularReadableCheck("problem.build_base_rootfs."+node.Name, resolveProblemCheckPath(p.ProblemDir, cfg.BaseRootFS), "build base_rootfs for "+node.Name)
+			r.addRegularReadableCheck("problem.build_playbook."+node.Name, resolveProblemCheckPath(p.ProblemDir, cfg.Playbook), "build playbook for "+node.Name)
+		}
 	} else {
-		r.addExecutableFileCheck("problem.build_script", buildScript, "scripts/build.sh")
+		buildScript := filepath.Join(p.ProblemDir, "scripts", "build.sh")
+		if _, err := os.Stat(buildScript); os.IsNotExist(err) {
+			r.add(StatusWarn, "problem", "problem.build_script", buildScript, "build.sh is missing; problem build will only verify rootfs_template")
+		} else {
+			r.addExecutableFileCheck("problem.build_script", buildScript, "scripts/build.sh")
+		}
 	}
 	cleanupScript := filepath.Join(p.ProblemDir, "scripts", "cleanup.sh")
 	if _, err := os.Stat(cleanupScript); os.IsNotExist(err) {
@@ -411,47 +426,53 @@ func (r *runner) addProblemChecks(problemID string) {
 
 func (r *runner) addProblemNetworkChecks(p *model.Problem) {
 	if !p.IsMultiVM() {
-		hostIP, hostErr := netip.ParseAddr(p.Network.HostIP)
-		guestIP, guestErr := netip.ParseAddr(p.Network.GuestIP)
-		if hostErr == nil && guestErr == nil && hostIP == guestIP {
-			r.add(StatusFail, "problem", "problem.network.addresses", "network", "host_ip and guest_ip must be different")
-		} else {
-			r.add(StatusOK, "problem", "problem.network.addresses", "network", "host_ip and guest_ip are distinct")
-		}
-		if hostErr == nil && guestErr == nil && p.Network.Prefix > 0 {
-			subnet := netip.PrefixFrom(hostIP, p.Network.Prefix).Masked()
-			if subnet.Contains(guestIP) {
-				r.add(StatusOK, "problem", "problem.network.subnet", subnet.String(), "guest_ip is inside host_ip subnet")
-			} else {
-				r.add(StatusFail, "problem", "problem.network.subnet", subnet.String(), "guest_ip is outside host_ip subnet", "guest_ip="+p.Network.GuestIP)
-			}
-		}
-		if p.Network.BaseCIDR != "" {
-			base, err := netip.ParsePrefix(p.Network.BaseCIDR)
-			if err != nil {
-				r.add(StatusWarn, "problem", "problem.network.base_cidr", p.Network.BaseCIDR, "base_cidr could not be parsed", err.Error())
-			} else if hostErr == nil && guestErr == nil && base.Contains(hostIP) && base.Contains(guestIP) {
-				r.add(StatusOK, "problem", "problem.network.base_cidr", p.Network.BaseCIDR, "host_ip and guest_ip are inside base_cidr")
-			} else {
-				r.add(StatusWarn, "problem", "problem.network.base_cidr", p.Network.BaseCIDR, "host_ip or guest_ip is outside base_cidr")
-			}
-		}
-		return
+		r.addSingleVMNetworkChecks(p)
 	}
+	r.addEffectiveTopologyChecks(p.EffectiveTopology())
+}
 
-	r.add(StatusOK, "problem", "problem.topology", "topology", fmt.Sprintf("topology has %d networks and %d nodes", len(p.Topology.Networks), len(p.Topology.Nodes)))
-	for _, network := range p.Topology.Networks {
+func (r *runner) addSingleVMNetworkChecks(p *model.Problem) {
+	hostIP, hostErr := netip.ParseAddr(p.Network.HostIP)
+	guestIP, guestErr := netip.ParseAddr(p.Network.GuestIP)
+	if hostErr == nil && guestErr == nil && hostIP == guestIP {
+		r.add(StatusFail, "problem", "problem.network.addresses", "network", "host_ip and guest_ip must be different")
+	} else {
+		r.add(StatusOK, "problem", "problem.network.addresses", "network", "host_ip and guest_ip are distinct")
+	}
+	if hostErr == nil && guestErr == nil && p.Network.Prefix > 0 {
+		subnet := netip.PrefixFrom(hostIP, p.Network.Prefix).Masked()
+		if subnet.Contains(guestIP) {
+			r.add(StatusOK, "problem", "problem.network.subnet", subnet.String(), "guest_ip is inside host_ip subnet")
+		} else {
+			r.add(StatusFail, "problem", "problem.network.subnet", subnet.String(), "guest_ip is outside host_ip subnet", "guest_ip="+p.Network.GuestIP)
+		}
+	}
+	if p.Network.BaseCIDR != "" {
+		base, err := netip.ParsePrefix(p.Network.BaseCIDR)
+		if err != nil {
+			r.add(StatusWarn, "problem", "problem.network.base_cidr", p.Network.BaseCIDR, "base_cidr could not be parsed", err.Error())
+		} else if hostErr == nil && guestErr == nil && base.Contains(hostIP) && base.Contains(guestIP) {
+			r.add(StatusOK, "problem", "problem.network.base_cidr", p.Network.BaseCIDR, "host_ip and guest_ip are inside base_cidr")
+		} else {
+			r.add(StatusWarn, "problem", "problem.network.base_cidr", p.Network.BaseCIDR, "host_ip or guest_ip is outside base_cidr")
+		}
+	}
+}
+
+func (r *runner) addEffectiveTopologyChecks(topology model.TopologyConfig) {
+	r.add(StatusOK, "problem", "problem.effective_topology", "effective topology", fmt.Sprintf("effective topology has %d networks and %d nodes", len(topology.Networks), len(topology.Nodes)))
+	for _, network := range topology.Networks {
 		subject := "network " + network.Name
 		if network.HostIP != "" {
-			r.add(StatusOK, "problem", "problem.topology.network."+network.Name, subject, "host_ip is set", "host_ip="+network.HostIP)
+			r.add(StatusOK, "problem", "problem.effective_topology.network."+network.Name, subject, "host_ip is set", "host_ip="+network.HostIP)
 		} else {
-			r.add(StatusSkip, "problem", "problem.topology.network."+network.Name, subject, "host_ip is not set; worker will not directly address this L2 network")
+			r.add(StatusSkip, "problem", "problem.effective_topology.network."+network.Name, subject, "host_ip is not set; worker will not directly address this L2 network")
 		}
 		if network.NAT {
-			r.add(StatusOK, "problem", "problem.topology.nat."+network.Name, subject, "NAT is enabled for this network")
+			r.add(StatusOK, "problem", "problem.effective_topology.nat."+network.Name, subject, "NAT is enabled for this network")
 		}
 	}
-	for _, node := range p.Topology.Nodes {
+	for _, node := range topology.Nodes {
 		management := ""
 		gateways := 0
 		for _, iface := range node.Interfaces {
@@ -462,7 +483,7 @@ func (r *runner) addProblemNetworkChecks(p *model.Problem) {
 				gateways++
 			}
 		}
-		r.add(StatusOK, "problem", "problem.topology.node."+node.Name, "node "+node.Name, fmt.Sprintf("node has %d interfaces, management=%s, default_gateways=%d", len(node.Interfaces), management, gateways))
+		r.add(StatusOK, "problem", "problem.effective_topology.node."+node.Name, "node "+node.Name, fmt.Sprintf("node has %d interfaces, management=%s, default_gateways=%d", len(node.Interfaces), management, gateways))
 	}
 }
 
@@ -491,6 +512,13 @@ func (r *runner) addReadableSet(idPrefix string, paths map[string]string) {
 		}
 		r.addRegularReadableCheck(id, path, paths[path])
 	}
+}
+
+func resolveProblemCheckPath(problemDir, path string) string {
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(problemDir, path)
 }
 
 func (r *runner) addDirectoryExistsCheck(id, path string, missingStatus Status) {

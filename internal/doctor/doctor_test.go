@@ -71,6 +71,9 @@ func TestProblemChecksValidProblem(t *testing.T) {
 	assertCheckStatus(t, result, "problem.load", StatusOK)
 	assertCheckStatus(t, result, "problem.scoring_command", StatusOK)
 	assertCheckStatus(t, result, "problem.scoring_timeout", StatusOK)
+	assertCheckStatus(t, result, "problem.effective_topology", StatusOK)
+	assertCheckStatus(t, result, "problem.effective_topology.network.mgmt", StatusOK)
+	assertCheckStatus(t, result, "problem.effective_topology.node.default", StatusOK)
 }
 
 func TestProblemChecksMissingScoringCommand(t *testing.T) {

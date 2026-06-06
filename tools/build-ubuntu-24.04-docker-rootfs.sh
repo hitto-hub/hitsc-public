@@ -3,6 +3,8 @@ set -euo pipefail
 
 BASE_ROOTFS="${BASE_ROOTFS:-/var/lib/hitsc-firecracker/rootfs/ubuntu-24.04-base.ext4}"
 OUTPUT="${OUTPUT:-/var/lib/hitsc-firecracker/rootfs/ubuntu-24.04-docker-base.ext4}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HITSC_REPO_DIR="${HITSC_REPO_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 SIZE="${SIZE:-6G}"
 SUITE="${SUITE:-noble}"
 MIRROR="${MIRROR:-http://archive.ubuntu.com/ubuntu}"
@@ -91,7 +93,7 @@ require_cmd cp truncate e2fsck resize2fs mount umount mountpoint chroot install 
 
 if [[ ! -f "${BASE_ROOTFS}" ]]; then
   echo "base rootfs is missing: ${BASE_ROOTFS}" >&2
-  echo "create it first: sudo tools/build-ubuntu-24.04-rootfs.sh" >&2
+  echo "create it first: sudo \"${HITSC_REPO_DIR}/tools/build-ubuntu-24.04-rootfs.sh\"" >&2
   exit 1
 fi
 
